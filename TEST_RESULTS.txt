@@ -1,7 +1,7 @@
-Moon Logic V3.0.1 / 2026-12-31
+Moon Logic V3.0.2 / 2026-12-31
 python3 run_tests.py (Lua 5.4 shared library, offline)
-Shared bus: 30 groups x 3600 polls, 1241 recipe starts/changes, 79148 enabled polls
-PASS: 117 V3 offline Lua integration assertions
+Shared bus: 30 groups x 3600 polls, 1314 recipe starts/changes, 79008 enabled polls
+PASS: 135 V3 offline Lua integration assertions
 
 The stress loop checks output and stop invariants on each of 108000 group polls.
 Inventory and heartbeat changes are injected. No actual bot delivery, pipe flow,
@@ -11,3 +11,9 @@ Additional offline reproduction with Moon Logic 2 control.lua input functions
 (chilla55/Moon-Logic-2 b4a42c81cc4f542ef19ff12e0d1b2a503fa1209a).
 Mock circuit contains hero-turret-1-for-gun-turret with only its recipe registered.
 V3.0: reproduced #item != ~recipe. V3.0.1: valid inserter order preserved.
+
+V3.0.2 sustained shortage probe, material disappears at second 3:
+- Available alternative: release at 18 s, new recipe enabled at 20 s.
+- Sole job, no progress: disabled at 62 s, still idle at 300 s.
+- Four boxes, one kit: no order.
+- Tests include simulated reload, other groups delivering and a slow recipe.
