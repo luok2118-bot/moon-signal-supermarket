@@ -1,8 +1,13 @@
-Moon Logic V3.0 / 2026-12-31
+Moon Logic V3.0.1 / 2026-12-31
 python3 run_tests.py (Lua 5.4 shared library, offline)
 Shared bus: 30 groups x 3600 polls, 1241 recipe starts/changes, 79148 enabled polls
-PASS: 106 V3 offline Lua integration assertions
+PASS: 117 V3 offline Lua integration assertions
 
 The stress loop checks output and stop invariants on each of 108000 group polls.
 Inventory and heartbeat changes are injected. No actual bot delivery, pipe flow,
 in-game Moon sandbox, or Factorio UPS measurements are included.
+
+Additional offline reproduction with Moon Logic 2 control.lua input functions
+(chilla55/Moon-Logic-2 b4a42c81cc4f542ef19ff12e0d1b2a503fa1209a).
+Mock circuit contains hero-turret-1-for-gun-turret with only its recipe registered.
+V3.0: reproduced #item != ~recipe. V3.0.1: valid inserter order preserved.

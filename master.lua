@@ -1,4 +1,4 @@
--- V3.0：目标库存广播器。整段粘贴到主 Moon，不加 /c。
+-- V3.0.1：目标库存广播器。整段粘贴到主 Moon，不加 /c。
 -- 输入红：机器人指令平台库存；输入绿：目标常量。
 -- 输出红：成品正缺口、可用原料负数 + E/R/T/V/N 协议信号。没有递归，没有组间派工。
 
@@ -26,7 +26,8 @@ end
 local p=_api and _api.prototypes
 local resetting=green[C.RESET_SIGNAL]>0
 local enabled=(not C.REQUIRE_ENABLE or green[C.ENABLE_SIGNAL]>0)
-local stock_ok=(not C.REQUIRE_STOCK_VALID or red[C.STOCK_VALID_SIGNAL]>0)
+-- 两条线各先按类型读取一次，促使 Moon 刷新本 tick 的原始信号表。
+local stock_ok=red[C.STOCK_VALID_SIGNAL]>0 or not C.REQUIRE_STOCK_VALID
 -- 每轮重建整份输出，撤销的目标/耗尽的库存自然消失。T 避开 0，断线时子组能立即识别。
 local result={
     ["red/@signal-V"]=3,
@@ -45,10 +46,39 @@ if not p or not p.item or resetting or not enabled or not stock_ok then
     return
 end
 
+-- Moon 0.1.12 的 pairs(输入线) 会先缩写整条线，物品与配方重名时可能在过滤前报错。
+-- next 仅检查代理自身的缓存字段。原始键保留 #/~/@，只读本 tick 数据，不将代理保存到 var。
+local registry=_api.global and _api.global.signals
+local inputs={}
+var.skipped_targets={}
+for index,wire in ipairs({green,red}) do
+    local cache,stamp
+    if registry then
+        for field,value in next,wire do
+            if field=="_cache" then cache=value end
+            if field=="_cache_tick" then stamp=value end
+        end
+    end
+    if stamp==game.tick and type(cache)=="table" then
+        inputs[index]=cache
+    else
+        -- 其他构建不一定公开缓存。只在能完整枚举时继续，避免把读取失败误判为空库存。
+        local ok,iter,state,first=pcall(pairs,wire)
+        if not ok then
+            var.status=(index==1 and "目标绿线" or "库存红线").."信号解析失败"
+            result["red/@signal-E"]=0
+            out=result
+            return
+        end
+        local snapshot={}
+        for key,value in iter,state,first do snapshot[key]=value end
+        inputs[index]=snapshot
+    end
+end
+
 local targets={}
 local keys={}
--- 目标线只允许普通品质物品；不要放recipe类型信号，避免Moon旧版遍历问题。
-for signal,value in pairs(green) do
+for signal,value in pairs(inputs[1]) do
     -- 同一物品可能带 normal/ 或 # 前缀，统一成 #内部名，避免重复计数。
     local key=signal
     if string.sub(key,1,7)=="normal/" then key=string.sub(key,8) end
@@ -57,8 +87,13 @@ for signal,value in pairs(green) do
     elseif not string.match(key,"/") then name=key end
     if name and p.item[name] and value>0 then
         local canonical="#"..name
-        if not targets[canonical] then keys[#keys+1]=canonical end
-        targets[canonical]=math.min(C.MAX_TARGET_COUNT,math.floor(value))
+        -- 隐藏物品可能只有同名配方登记。不能按物品读取或广播，也不能改发配方信号。
+        if registry and not registry[canonical] then
+            var.skipped_targets[canonical]="Moon 未登记该物品信号"
+        else
+            if not targets[canonical] then keys[#keys+1]=canonical end
+            targets[canonical]=math.min(C.MAX_TARGET_COUNT,math.floor(value))
+        end
     end
 end
 -- 超限整批停机。按遍历顺序截断可能让不同组看到不同的任务集合。
@@ -90,13 +125,13 @@ end
 -- 物品信号不能同时表示缺口和库存。补库期间保护该物品，补足后才允许下游领取。
 -- 仅有需求时扫描一次库存，供所有组共享。负库存、其他品质、流体都不参与备料。
 if active_count>0 then
-    for signal,count in pairs(red) do
+    for signal,count in pairs(inputs[2]) do
         if count>0 then
             local key=signal
             if string.sub(key,1,7)=="normal/" then key=string.sub(key,8) end
             if string.sub(key,1,1)~="#" then key="#"..key end
             -- 只认普通物品原型，跳过其他品质前缀和虚拟信号；数量限制在有符号信号范围。
-            if not active[key] and p.item[string.sub(key,2)] then
+            if not active[key] and (not registry or registry[key]) and p.item[string.sub(key,2)] then
                 result["red/"..key]=-math.min(2147483647,math.floor(count))
             end
         end
@@ -106,6 +141,7 @@ end
 result["red/@signal-N"]=active_count
 var.active=active
 var.status="运行：目标"..tostring(#keys).."项，待补"..tostring(active_count).."项"
+if next(var.skipped_targets) then var.status=var.status.."，有未登记物品，见 skipped_targets" end
 result["red/@signal-E"]=1
 result["red/@signal-R"]=0
 out=result

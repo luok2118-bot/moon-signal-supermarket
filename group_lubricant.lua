@@ -1,4 +1,4 @@
--- V3.0：黑名单组执行器。整段粘贴到每组 Moon，不加 /c。
+-- V3.0.1：黑名单组执行器。整段粘贴到每组 Moon，不加 /c。
 -- 输入红：V3主Moon缺口和原料广播；输入绿：本组黑名单常量（物品非零=禁止）。
 -- 输出绿：配方+A启停；输出红：各请求箱的原料请求。没有回传线路。
 
@@ -49,7 +49,7 @@ local C = {
     CACHE_SECONDS = 60,               -- 配方缓存寿命；修改配置后也可用R立即刷新
     MAX_CHECKED_TARGETS = 200,        -- 超过此数量停机，避免异常大任务表
     MAX_NEW_LOOKUPS_PER_POLL = 4,     -- 每次最多新查几种配方，分散开销
-    STATE_VERSION = 300,             -- 改状态结构时增加
+    STATE_VERSION = 301,             -- 改状态结构时增加
 }
 -- ==================== 以下为程序 ====================
 -- 先设 delay，保证所有提前返回的分支都按同一节奏检查恢复条件。
@@ -67,6 +67,7 @@ local force=_api and _api.game and _api.game.forces[C.FORCE_NAME]
 local p=_api and _api.prototypes
 local surface=_api and _api.game and _api.game.surfaces[C.SURFACE_NAME]
 local machine=p and p.entity and p.entity[C.MACHINE_NAME]
+local registry=_api and _api.global and _api.global.signals
 local beat=red["@signal-T"]
 local count=red["@signal-N"]
 -- 只要心跳值变了就算收到更新，允许计数回绕。用游戏 tick 差处理漏采和轮询间隔变化。
@@ -188,12 +189,33 @@ end
 if not job or ((stalled or timeslice) and count>1) then
     local demands={}
     local keys={}
-    for signal,value in pairs(red) do
+    -- 前面的 T/N 已刷新 Moon 0.1.12 输入。只查看代理的缓存字段，保留类型前缀。
+    -- 直接遍历代理会先缩写所有信号，连本应跳过的同名配方也可能触发 control.lua:98。
+    local cache,stamp
+    if registry then
+        for field,value in next,red do
+            if field=="_cache" then cache=value end
+            if field=="_cache_tick" then stamp=value end
+        end
+    end
+    local iter,state,first=next,cache,nil
+    if stamp~=tick or type(cache)~="table" then
+        -- 其他构建走标准输入迭代，解析失败时撤销上轮请求，下一次轮询自动重试。
+        local ok
+        ok,iter,state,first=pcall(pairs,red)
+        if not ok then
+            var.current=nil
+            var.status="广播红线信号解析失败"
+            out=result
+            return
+        end
+    end
+    for signal,value in iter,state,first do
         if value>0 then
             local key=signal
             if string.sub(key,1,7)=="normal/" then key=string.sub(key,8) end
             if string.sub(key,1,1)~="#" then key="#"..key end
-            if p.item[string.sub(key,2)] and not demands[key] then
+            if (not registry or registry[key]) and p.item[string.sub(key,2)] and not demands[key] then
                 demands[key]=value
                 keys[#keys+1]=key
             end
@@ -278,6 +300,9 @@ if not job or ((stalled or timeslice) and count>1) then
                                 if v.type=="fluid" then
                                     has_fluid=true
                                     if not C.FLUID_INPUTS[v.name] then fit=false end
+                                elseif v.type=="item" and registry and not registry["#"..v.name] then
+                                    -- 有物品原型也不一定有可用物品信号，避免后面按不存在的键读库存。
+                                    fit=false
                                 end
                             end
                             for _,v in ipairs(r.products) do
@@ -330,7 +355,7 @@ if not job or ((stalled or timeslice) and count>1) then
                     entry={checked=tick,data=selected or false}
                     var.cache[key]=entry
                     if selected then var.issues[key]=nil
-                    else var.issues[key]="无已解锁且兼容的配方/流体条件" end
+                    else var.issues[key]="无已解锁且兼容的配方/流体条件，或原料信号未登记" end
                 else entry=nil end
             end
             if entry and entry.data and force.recipes[entry.data.name]

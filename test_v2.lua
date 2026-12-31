@@ -515,6 +515,75 @@ do
     check(not other.var.current,'unconnected fluid refused by oil preset')
 end
 
+-- Moon 0.1.12 的输入迭代先缩写整张表。模拟英雄炮塔只有同名配方登记的存档。
+do
+    local hero='hero-turret-1-for-gun-turret'
+    local registry={['~'..hero]=true,['#inserter']=true,['#iron-plate']=true,
+        ['#iron-gear-wheel']=true,['#electronic-circuit']=true,['#rail']=true,
+        ['#stone']=true,['#steel-plate']=true,['#iron-stick']=true}
+    local function install(env)
+        env._api.global={signals=registry}
+        env._api.prototypes.item[hero]={hidden=true}
+        env.pairs=function(t)
+            if rawget(t,'_cache') then
+                error('MOD BUG - signal string/abbrev mismatch: #'..hero..' != ~'..hero)
+            end
+            return pairs(t)
+        end
+    end
+    local function wire(env,values)
+        return setmetatable({_cache_tick=-1,_cache={}},{
+            __index=function(t,key)
+                if key:sub(1,1)=='#' and not registry[key] then error('Unknown signal: '..key) end
+                t._cache_tick=env.game.tick
+                t._cache=values
+                return values[key] or 0
+            end})
+    end
+    local m,send=fixture(master_source)
+    install(m)
+    local stock={['@signal-H']=1,['#'..hero]=3,['#iron-plate']=2,
+        ['#iron-gear-wheel']=8,['#electronic-circuit']=6,['~inserter']=99}
+    m.red=wire(m,stock)
+    m.green=wire(m,{['@signal-E']=1,['#'..hero]=10,['#inserter']=5,['~inserter']=40})
+    local ok,err=pcall(m.pairs,m.red)
+    check(not ok and err:find('#'..hero..' != ~'..hero,1,true),'reproduce signal abbreviation mismatch')
+    local output=send(0)
+    check(output['red/#inserter']==5 and output['red/@signal-N']==1,'valid target survives collision')
+    check(m.var.skipped_targets['#'..hero] and not output['red/#'..hero]
+        and not output['red/~'..hero],'hidden item is diagnosed and never broadcast')
+    check(output['red/#iron-plate']==-2 and not output['red/~inserter'],'keep typed stock, skip recipe')
+    for _,source in ipairs({group_source,assert(io.open('group_lubricant.lua')):read('*a')}) do
+        local g,run=fixture(source)
+        install(g)
+        local frame=to_wire(output,'red')
+        frame['~inserter']=9
+        frame['#'..hero]=-2
+        g.red=wire(g,frame)
+        run(0)
+        local o=run(120)
+        check(o['green/~inserter']==1 and o['red/#iron-plate']==2,'typed demand and stock survive collision')
+        g.red=signals({['@signal-V']=3,['@signal-E']=1,['@signal-T']=5,['@signal-N']=1,
+            ['#rail']=1,['~rail']=1})
+        o=run(180)
+        check(o['green/@signal-A']==0 and not o['red/#iron-plate'] and not g.var.current,
+            'failed enumeration clears previous order')
+    end
+    -- 原料本身缺登记时，跳过这一配方，后面的齐料目标仍能被选择。
+    local g,run=fixture(group_source)
+    install(g)
+    g._api.game.forces.player.recipes.inserter.ingredients[1].name=hero
+    g.red=wire(g,bus({['#inserter']=10,['#rail']=10},0))
+    run(0)
+    check(g.var.current.key=='#rail' and g.var.issues['#inserter'],'unregistered ingredient skipped')
+    m.red=signals({['@signal-H']=1,['~inserter']=10})
+    output=send(60)
+    check(output['red/@signal-E']==0 and not output['red/#inserter'],'unreadable inventory stops master')
+    m.red=wire(m,stock)
+    output=send(120)
+    check(output['red/@signal-E']==1 and output['red/#inserter']==5,'recover after wire repair')
+end
+
 -- 同一主控、30 组共享广播。只模拟信号，库存序列独立注入，不假设机器人已经送达。
 do
     local master,send=fixture(master_source)
