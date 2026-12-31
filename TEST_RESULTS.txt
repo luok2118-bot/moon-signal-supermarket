@@ -1,0 +1,6 @@
+V2.0 / 2026-10-27
+fix / 2026-12-20: progress uses lowest deficit since job start (STATE_VERSION 201)
+
+PASS: 51 offline Lua integration assertions
+Runtime: Lua 5.2 shared library through ctypes (this run)
+No in-game Factorio / Moon compatibility verification has been performed.
