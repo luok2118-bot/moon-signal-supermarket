@@ -1,6 +1,6 @@
 -- Offline tests. Do not paste into Moon.
-local master_source=assert(io.open('moon_factory_v2/master.lua')):read('*a')
-local group_source=assert(io.open('moon_factory_v2/group.lua')):read('*a')
+local master_source=assert(io.open('master.lua')):read('*a')
+local group_source=assert(io.open('group.lua')):read('*a')
 local n=0
 local function check(c,m) assert(c,m);n=n+1 end
 local function signals(t)
@@ -46,7 +46,7 @@ local function fixture(source)
     local env=setmetatable({var={},out={},game={tick=0},red=signals(),green=signals(),
         counts=counts,_api={game={forces={player={recipes=recipes}},surfaces={nauvis={get_property=function()return 1000 end}}},
         prototypes={item=items,fluid={lubricant={}},entity={['assembling-machine-3']=machine}}}}, {__index=_G})
-    local fn=assert(load(source,'moon-v2','t',env))
+    local fn=assert(load(source,'moon-v3','t',env))
     local function run(tick,red,green)
         env.game.tick=tick
         if red then env.red=signals(red)end
@@ -56,8 +56,15 @@ local function fixture(source)
     return env,run
 end
 local function bus(targets,tick)
-    local b={['@signal-E']=1,['@signal-V']=2,['@signal-T']=tick+1}
-    for k,v in pairs(targets)do b[k]=v end
+    local b={['@signal-E']=1,['@signal-V']=3,['@signal-T']=tick+1,['@signal-N']=0}
+    for _,name in ipairs({'iron-plate','copper-plate','iron-stick','stone','steel-plate',
+                           'electronic-circuit','iron-gear-wheel','fast-transport-belt'}) do
+        b['#'..name]=-10000
+    end
+    for k,v in pairs(targets) do
+        b[k]=v
+        if v>0 then b['@signal-N']=b['@signal-N']+1 end
+    end
     return b
 end
 local function to_wire(output,color)
@@ -86,7 +93,7 @@ do
     o=run(420,{['@signal-H']=1,['#rail']=0},{['@signal-E']=1,['@signal-R']=1,['#rail']=100})
     check(o['red/@signal-R']==1 and next(e.var.active)==nil,'R clears active state and broadcasts reset')
     o=run(480,{['@signal-H']=1},{['@signal-E']=1,['normal/#rail']=100})
-    check(o['red/#rail']==100 and o['red/@signal-V']==2,'normal-quality typed signal and V2 header')
+    check(o['red/#rail']==100 and o['red/@signal-V']==3,'normal-quality typed signal and V3 header')
     check(o['red/@signal-T']~=0,'master heartbeat is nonzero')
     o=run(540,{['@signal-H']=1},{['@signal-E']=1})
     check(not o['red/#rail'] and next(e.var.active)==nil,'removed targets clear old outputs and state')
@@ -119,15 +126,15 @@ do
     local e,run=fixture(group_source)
     local d={['#inserter']=100,['#rail']=100}
     run(0,bus(d,0));run(120,bus(d,120))
-    local o=run(1860,bus(d,1860))
+    local o=run(3660,bus(d,3660))
     check(e.var.current.key=='#inserter','startup+stall window not yet expired')
-    o=run(1920,bus(d,1920))
+    o=run(3720,bus(d,3720))
     check(e.var.cooldowns['#inserter'] and e.var.current.key=='#rail','starved job cools and switches to other final product')
-    o=run(2040,bus(d,2040))
+    o=run(3840,bus(d,3840))
     check(o['green/~rail']==1 and o['green/@signal-A']==1,'replacement job actually runs')
-    run(2100,bus({['#inserter']=100},2100))
+    run(3900,bus({['#inserter']=100},3900))
     check(e.var.current==nil,'cooled task not immediately retried when others disappear')
-    run(5520,bus({['#inserter']=100},5520))
+    run(7320,bus({['#inserter']=100},7320))
     check(e.var.current and e.var.current.key=='#inserter','cooldown expiry permits retry')
 end
 do
@@ -147,14 +154,14 @@ do
     local e,run=fixture(group_source)
     run(0,bus({['#rail']=100},0));run(120,bus({['#rail']=100},120))
     local i=0
-    for t=180,1980,60 do
+    for t=180,3780,60 do
         i=i+1
         local d=(i%2==1) and 99 or 100
-        run(t,bus({['#rail']=d},t))
+        run(t,bus({['#rail']=d,['#slow-item']=10},t))
     end
-    check(e.var.current==nil and e.var.cooldowns['#rail']~=nil,
+    check(e.var.current.key=='#slow-item' and e.var.cooldowns['#rail']~=nil,
         'consumption oscillation no longer counts as endless progress')
-    run(5520,bus({['#rail']=100},5520))
+    run(7380,bus({['#rail']=100},7380))
     check(e.var.current and e.var.current.key=='#rail','cooldown expiry still retries consumed item')
 end
 do
@@ -198,14 +205,14 @@ do
     local source=group_source:gsub('REQUEST_MODE = "seconds"','REQUEST_MODE = "crafts"',1)
         :gsub('FIXED_CRAFTS = 20','FIXED_CRAFTS = 100',1)
     local e2,r2=fixture(source)
-    r2(0,bus({['#rail']=100},0));local o=r2(120,bus({['#rail']=100},120))
+    r2(0,bus({['#rail']=200},0));local o=r2(120,bus({['#rail']=200},120))
     check(o['red/#iron-stick']==100,'fixed buffer can exceed old limit20')
     check(e2.var.current.key=='#rail','request buffer is not a production task quota')
 end
 do
     local em,rm=fixture(master_source)
     local eg,rg=fixture(group_source)
-    local stock={['@signal-H']=1,['#rail']=0}
+    local stock={['@signal-H']=1,['#rail']=0,['#steel-plate']=4,['#iron-stick']=4,['#stone']=4}
     local targets={['@signal-E']=1,['#rail']=10}
     local o=rm(0,stock,targets);rg(0,to_wire(o,'red'),{})
     o=rm(120,stock,targets);rg(120,to_wire(o,'red'),{})
@@ -214,4 +221,364 @@ do
     o=rm(180,stock,targets);rg(180,to_wire(o,'red'),{})
     check(eg.out['green/@signal-A']==0,'master completion propagates stop to group')
 end
-print('PASS: '..n..' V2 offline Lua integration assertions')
+-- V3 集成：用主控实际输出驱动组，缺料时禁止发出任何半套请求。
+local function system(source)
+    local master,broadcast=fixture(master_source)
+    local group,consume=fixture(source or group_source)
+    local function step(second,stock,targets,flags)
+        local frame=broadcast(second*60,stock,targets)
+        return consume(second*60,to_wire(frame,'red'),flags or {}),frame
+    end
+    return group,step,master
+end
+
+do
+    local group,step=system()
+    local stock={['@signal-H']=1,['#iron-plate']=900,['#iron-gear-wheel']=9,
+        ['rare/#electronic-circuit']=999,['#electronic-circuit']=-4}
+    local targets={['@signal-E']=1,['#inserter']=100}
+    local o,frame=step(0,stock,targets)
+    check(not group.var.current and not o['red/#iron-plate'],'no partial order when missing circuits')
+    check(group.var.issues['#inserter']=='缺料 #electronic-circuit','diagnostic identifies bottleneck')
+    check(frame['red/#iron-plate']==-900 and not frame['red/#electronic-circuit'],
+        'negative stock and other qualities excluded')
+    stock['#electronic-circuit']=nil
+    stock['normal/#electronic-circuit']=2
+    step(1,stock,targets)
+    o=step(3,stock,targets)
+    check(o['red/#iron-plate']==2 and o['red/#iron-gear-wheel']==2 and o['red/#electronic-circuit']==2,
+        'two complete sets cap every ingredient')
+    stock['normal/#electronic-circuit']=nil
+    for second=4,62 do
+        o=step(second,stock,targets)
+        assert(o['red/#electronic-circuit']==2 and o['green/@signal-A']==1,'protect in-flight material')
+    end
+    o=step(63,stock,targets)
+    check(o['red/#iron-plate']==1 and not group.var.cooldowns['#inserter'],'retain one set at timeout')
+    o=step(300,stock,targets)
+    check(o['red/#electronic-circuit']==1 and o['green/@signal-A']==1,'only job survives long delivery')
+    stock['#inserter']=1
+    stock['#electronic-circuit']=90
+    o=step(301,stock,targets)
+    check(o['red/#iron-plate']==9,'recovery follows new limiting ingredient')
+    stock['#inserter']=99
+    o=step(302,stock,targets)
+    check(o['red/#iron-plate']==1,'tail below minimum buffer')
+    stock['@signal-H']=nil
+    o=step(303,stock,targets)
+    check(o['green/@signal-A']==0 and not o['red/#iron-plate'] and group.var.request_crafts==0,
+        'stock disconnect clears requests and diagnostics')
+end
+
+do
+    local g,step=system()
+    local stock={['@signal-H']=1,['#iron-plate']=1,['#iron-gear-wheel']=1,
+        ['#iron-stick']=40,['#steel-plate']=40,['#stone']=40}
+    local goals={['@signal-E']=1,['#inserter']=200,['#rail']=5}
+    step(0,stock,goals)
+    local o=step(2,stock,goals)
+    check(o['green/~rail']==1 and o['red/#stone']==3,'skip unavailable job and round multi-yield up')
+    stock['#electronic-circuit']=1
+    stock['#rail']=5
+    o=step(3,stock,goals)
+    check(o['green/@signal-A']==0 and not o['red/#stone'],'drain clears old order')
+    o=step(5,stock,goals)
+    check(o['green/~inserter']==1 and not o['green/~rail'] and o['green/@signal-A']==1,
+        'never output two recipe signals during switch')
+    goals['#inserter']=nil
+    o=step(6,stock,goals)
+    check(not g.var.current and not o['red/#iron-plate'],'live cancellation cleans up')
+end
+
+do
+    -- 铁棒既是目标又是铁路的原料，补满后同一信号由正变负。
+    local g,step=system()
+    local stock={['@signal-H']=1,['#iron-plate']=10,['#iron-stick']=2,['#stone']=5,['#steel-plate']=5}
+    local goals={['@signal-E']=1,['#iron-stick']=10,['#rail']=10}
+    local o,frame=step(0,stock,goals,{['#iron-stick']=1})
+    check(frame['red/#iron-stick']==8 and not g.var.current,'active target protected from downstream')
+    stock['#iron-stick']=10
+    o,frame=step(1,stock,goals)
+    check(frame['red/#iron-stick']==-10 and g.var.current.key=='#rail','stock released at completion')
+    stock['#stone']=0
+    o=step(3,stock,goals)
+    check(not g.var.current and not o['red/#steel-plate'],'recheck inputs before first request')
+    stock['#stone']=4
+    step(4,stock,goals)
+    o=step(6,stock,goals)
+    check(o['red/#stone']==4,'stock restoration invalidates no recipe cache')
+    goals['@signal-R']=1
+    o=step(7,stock,goals)
+    check(not g.var.current and not next(g.var.cache) and not o['red/#stone'],'reset during production')
+end
+
+do
+    local g,run=fixture(group_source)
+    local d={['#inserter']=200,['#rail']=50}
+    run(0,bus(d,0))
+    run(120,bus(d,120))
+    d['#inserter']=199
+    run(42*60,bus(d,42*60))
+    run(81*60,bus(d,81*60))
+    check(g.var.current.key=='#inserter','40 second delivery cadence protected after progress')
+    for second=82,182 do
+        if (second-2)%40==0 then d['#inserter']=d['#inserter']-1 end
+        run(second*60,bus(d,second*60))
+    end
+    check(g.var.current.key=='#rail' and not g.var.cooldowns['#inserter'],'productive jobs yield fairly')
+    local old=bus(d,200)
+    old['@signal-V']=2
+    check(run(183*60,old)['green/@signal-A']==0 and not g.var.current,'old protocol refused')
+    old['@signal-V']=3
+    old['@signal-N']=1
+    run(184*60,old)
+    check(not g.var.current,'incomplete frame rejected')
+    old['@signal-T']=0
+    old['@signal-N']=2
+    run(185*60,old)
+    check(not g.var.current,'absent heartbeat refused')
+end
+
+do
+    local g,run=fixture(group_source)
+    local d={['#inserter']=100,['#rail']=10,['#stone']=0}
+    run(0,bus(d,0))
+    run(120,bus(d,120))
+    local o=run(62*60,bus(d,62*60))
+    check(o['red/#iron-plate']==1 and not g.var.cooldowns['#inserter'],'blocked alternative does not cancel')
+    d['#stone']=-1
+    run(63*60,bus(d,63*60))
+    check(g.var.retry['#inserter']==2 and g.var.current.key=='#rail','late alternative triggers extended retry')
+    run(65*60,bus(d,65*60))
+    run(125*60,bus(d,125*60))
+    run(127*60,bus(d,127*60))
+    run(188*60,bus(d,188*60))
+    check(g.var.current.key=='#inserter','second attempt exceeds original timeout')
+    d['#inserter']=99
+    run(200*60,bus(d,200*60))
+    check(not g.var.retry['#inserter'],'first progress clears retry penalty')
+end
+
+do
+    local source=group_source:gsub('REQUEST_BOXES = 1','REQUEST_BOXES = 4',1)
+    local g,run=fixture(source)
+    local d={['#rail']=17}
+    run(0,bus(d,0))
+    check(run(120,bus(d,120))['red/#stone']==3,'nine crafts shared across four identical boxes')
+    source=group_source:gsub('FLUID_INPUTS = %{%}', 'FLUID_INPUTS = {["lubricant"]=true}',1)
+        :gsub('MAX_REQUEST_PER_ITEM = 2000','MAX_REQUEST_PER_ITEM = 24',1)
+    g,run=fixture(source)
+    d={['#express-transport-belt']=100,['#iron-gear-wheel']=-9}
+    run(0,bus(d,0))
+    check(not g.var.current,'nine gears cannot fund a ten gear recipe')
+    d['#iron-gear-wheel']=-1000
+    run(60,bus(d,60))
+    local o=run(180,bus(d,180))
+    check(o['red/#iron-gear-wheel']==20 and o['red/#fast-transport-belt']==2,
+        'per-item cap scales all ingredients in whole sets')
+end
+
+do
+    local source=group_source:gsub('SELECTION_MODE = "round_robin"','SELECTION_MODE = "largest_deficit"',1)
+    local g,run=fixture(source)
+    run(0,bus({['#inserter']=80,['#rail']=700,['#slow-item']=1000,['#iron-plate']=0},0))
+    check(g.var.current.key=='#rail','largest deficit only among feasible recipes')
+    local slow,advance=fixture(group_source)
+    advance(0,bus({['#slow-item']=1},0))
+    advance(120,bus({['#slow-item']=1},120))
+    local d={['#slow-item']=1,['#rail']=1}
+    advance(200*60,bus(d,200*60))
+    check(slow.var.current.key=='#slow-item','slow production protected from time slice')
+    advance(320*60,bus(d,320*60))
+    check(slow.var.current.key=='#rail','long stall eventually yields')
+end
+
+-- 200 个目标中仅最后一个可做，每轮只查四个，短缓存配置也必须能查到末项。
+do
+    local source=group_source:gsub('CACHE_SECONDS = 60','CACHE_SECONDS = 1',1)
+    local g,run=fixture(source)
+    local d={['#rail']=12}
+    for i=1,199 do
+        local name=string.format('blocked-%03d',i)
+        d['#'..name]=1
+        g._api.prototypes.item[name]={}
+    end
+    for second=0,49 do
+        run(second*60,bus(d,second*60))
+        local count=0
+        for _ in pairs(g.var.cache) do count=count+1 end
+        assert(count<=(second+1)*4,'lookup budget exceeded')
+    end
+    check(g.var.current and g.var.current.key=='#rail','bounded lookup reaches last target')
+    local m,master=fixture(master_source)
+    m._api.prototypes.item=g._api.prototypes.item
+    d['@signal-E']=1
+    d['#inserter']=1
+    check(master(0,{['@signal-H']=1},d)['red/@signal-E']==0,'201 targets stop master')
+end
+
+-- 在途取货导致库存归零可以等待；原料变成需要补库的成品时应停止下游取货。
+do
+    local g,step=system()
+    local goals={['@signal-E']=1,['#rail']=50,['#iron-stick']=10}
+    local stock={['@signal-H']=1,['#iron-stick']=10,['#iron-plate']=30,['#stone']=30,['#steel-plate']=30}
+    step(0,stock,goals)
+    check(step(2,stock,goals)['red/#iron-stick']==10,'inactive target available to downstream')
+    stock['#iron-stick']=2
+    local o=step(3,stock,goals)
+    check(g.var.current.key=='#iron-stick' and not o['red/#iron-stick'],'replenishment preempts downstream')
+    o=step(5,stock,goals)
+    check(o['red/#iron-plate']==4 and not o['green/~rail'],'upstream ingredient is explicitly targeted')
+    g._api.prototypes.entity['assembling-machine-3'].get_crafting_speed=function() error('bad quality') end
+    o=step(6,stock,goals)
+    check(o['green/@signal-A']==0 and not o['red/#iron-plate'],'bad speed lookup releases outputs')
+end
+
+-- 模拟读档重建普通表。每个字段必须能单独保存，不能引用游戏对象、函数或代理表。
+local function copy_saved(value)
+    if type(value)~='table' then
+        assert(type(value)=='number' or type(value)=='string' or type(value)=='boolean')
+        return value
+    end
+    assert(not getmetatable(value),'persistent proxy table')
+    local copy={}
+    for key,field in pairs(value) do copy[key]=copy_saved(field) end
+    return copy
+end
+do
+    local g,run=fixture(group_source)
+    local d={['#inserter']=100}
+    run(0,bus(d,0))
+    local saved=copy_saved(g.var)
+    g,run=fixture(group_source)
+    g.var=saved
+    check(run(60,bus(d,60))['green/@signal-A']==0,'reload preserves drain')
+    run(120,bus(d,120))
+    saved=copy_saved(g.var)
+    g,run=fixture(group_source)
+    g.var=saved
+    d['#iron-plate']=0
+    check(run(180,bus(d,180))['red/#iron-plate']==25,'reload preserves outstanding requests')
+    g.var.schema=201
+    check(run(240,bus(d,240))['green/@signal-A']==0,'old state cannot bypass new stock checks')
+end
+
+do
+    local g,run=fixture(group_source)
+    local ingredients=g._api.game.forces.player.recipes.inserter.ingredients
+    ingredients[#ingredients+1]=material('iron-plate',2)
+    local d={['#inserter']=50,['#iron-plate']=-2}
+    run(0,bus(d,0))
+    check(not g.var.current,'duplicate ingredient quantities are summed')
+    d['#iron-plate']=-8
+    run(60,bus(d,60))
+    local o=run(180,bus(d,180))
+    check(o['red/#iron-plate']==6 and o['red/#iron-gear-wheel']==2,'merged materials cap complete sets')
+end
+
+-- 润滑油组独立交付，同一段调度代码的专用配置，按实际交付文件运行。
+do
+    local oil=assert(io.open('group_lubricant.lua')):read('*a')
+    local marker='-- ==================== 以下为程序'
+    check(oil:sub(assert(oil:find(marker,1,true)))==group_source:sub(assert(group_source:find(marker,1,true))),
+        'oil preset scheduler stays in sync')
+    local g,step=system(oil)
+    local goals={['@signal-E']=1,['#express-transport-belt']=100}
+    local stock={['@signal-H']=1,['#fast-transport-belt']=15,['#iron-gear-wheel']=9}
+    local o=step(0,stock,goals)
+    check(not g.var.current and not o['red/#fast-transport-belt'],'blue belt missing gears')
+    stock['#iron-gear-wheel']=27
+    stock['#fast-transport-belt']=0
+    step(1,stock,goals)
+    check(not g.var.current,'blue belt missing red belts')
+    stock['#fast-transport-belt']=12
+    step(2,stock,goals)
+    o=step(4,stock,goals)
+    check(o['green/~express-transport-belt']==1 and o['red/#iron-gear-wheel']==20
+        and o['red/#fast-transport-belt']==2,'oil preset sizes whole blue belt kits')
+    check(not o['red/=lubricant'] and not o['red/#lubricant'],'no fluid shipment')
+    local plain,plain_step=system()
+    plain_step(0,stock,goals)
+    check(not plain.var.current,'ordinary group skips blue belts')
+    goals['#rail']=10
+    stock['#iron-stick']=20
+    stock['#steel-plate']=20
+    stock['#stone']=20
+    step(64,stock,goals)
+    o=step(66,stock,goals)
+    check(o['green/~rail']==1 and not o['green/~express-transport-belt']
+        and not o['red/#iron-gear-wheel'],'stalled oil recipe yields to solid task')
+    local other,other_step=system(oil)
+    other._api.game.forces.player.recipes['express-transport-belt'].ingredients[3].name='water'
+    goals['#rail']=nil
+    other_step(0,stock,goals)
+    check(not other.var.current,'unconnected fluid refused by oil preset')
+end
+
+-- 同一主控、30 组共享广播。只模拟信号，库存序列独立注入，不假设机器人已经送达。
+do
+    local master,send=fixture(master_source)
+    local groups={}
+    for i=1,30 do
+        local group,run=fixture(group_source)
+        group.uid=i
+        groups[i]={state=group,run=run}
+    end
+    local stock={['@signal-H']=1,['#iron-plate']=100,['#iron-gear-wheel']=100,
+        ['#electronic-circuit']=30,['#stone']=30,['#iron-stick']=10,['#steel-plate']=20}
+    local targets={['@signal-E']=1,['#rail']=50,['#inserter']=100,['#slow-item']=5}
+    local first={}
+    local changes=0
+    local enabled=0
+    local frame
+    for second=0,3599 do
+        local tick=second*60
+        local phase=second%300
+        -- 交替缺料，撤销并恢复目标，加入持续消耗、负库存和库存信号丢失。
+        stock['#electronic-circuit']=phase<50 and 2 or 0
+        stock['#stone']=phase<150 and 30 or -1
+        stock['#iron-plate']=phase<200 and 100 or 0
+        stock['#rail']=(second%40)*2
+        stock['#inserter']=math.floor(second/40)%3
+        stock['@signal-H']=phase==245 and 0 or 1
+        targets['#slow-item']=phase<250 and 5 or 0
+        targets['@signal-E']=phase==258 and 0 or 1
+        targets['@signal-R']=phase==273 and 1 or 0
+        if phase<110 or phase>130 then frame=to_wire(send(tick,stock,targets),'red') end
+        for i,group in ipairs(groups) do
+            local state=group.state
+            local old=state.var.output_recipe
+            local flags={['#rail']=(second+i)%55==0 and -1 or 0,
+                ['@signal-S']=(second+i)%167==0 and 1 or 0}
+            local output=group.run(tick,frame,flags)
+            if second==0 then first[state.var.current.key]=true end
+            local recipe_count=0
+            for signal,value in pairs(output) do
+                if signal:sub(1,7)=='green/~' then recipe_count=recipe_count+1 end
+                if signal:sub(1,5)=='red/#' then
+                    assert(output['green/@signal-A']==1 and value>0 and value%1==0,'orphan or partial request')
+                    local ingredient=signal:sub(5)
+                    assert(value==state.var.current.data.solids[ingredient]*state.var.request_crafts,
+                        'ingredient mismatch')
+                end
+            end
+            assert(recipe_count<=1,'overlapping recipes')
+            if phase>=120 and phase<=130 or phase==245 or phase==258 or phase==273 or flags['@signal-S']==1 then
+                assert(output['green/@signal-A']==0,'interlock failure')
+            end
+            if output['green/@signal-A']==1 then
+                local job=state.var.current
+                assert(recipe_count==1 and output['green/~'..job.data.name]==1,'missing recipe')
+                assert((flags[job.key] or 0)==0 and frame[job.key]>0,'invalid order')
+                assert(state.var.request_crafts<=math.ceil(frame[job.key]/job.data.yield),'tail overflow')
+                if old~=state.var.output_recipe then changes=changes+1 end
+                enabled=enabled+1
+            end
+        end
+    end
+    check(first['#rail'] and first['#inserter'] and first['#slow-item'],'uid distributes initial orders')
+    check(changes>30 and enabled>10000,'groups recover during repeated fault cycles')
+    check(master.counts.recipe_scans==0,'master never traverses recipe catalogue')
+    print('Shared bus: 30 groups x 3600 polls, '..changes..' recipe starts/changes, '..enabled..' enabled polls')
+end
+print('PASS: '..n..' V3 offline Lua integration assertions')

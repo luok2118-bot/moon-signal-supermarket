@@ -1,5 +1,5 @@
--- V2.0：黑名单组执行器。整段粘贴到每组 Moon，不加 /c。
--- 输入红：V2主Moon缺口广播；输入绿：本组黑名单常量（物品非零=禁止）。
+-- V3.0：黑名单组执行器。整段粘贴到每组 Moon，不加 /c。
+-- 输入红：V3主Moon缺口和原料广播；输入绿：本组黑名单常量（物品非零=禁止）。
 -- 输出绿：配方+A启停；输出红：各请求箱的原料请求。没有回传线路。
 
 -- ==================== 可调整参数 ====================
@@ -17,18 +17,21 @@ local C = {
 
     DRAIN_SECONDS = 2,                -- 换配方先停料、清请求的等待时间
     MIN_RUN_SECONDS = 10,             -- 时间片轮换前的最短运行；补够/拉黑/停机立即停止
-    STARTUP_GRACE_SECONDS = 15,       -- 新任务搬料宽限时间
-    STALL_SECONDS = 15,               -- 无成品缺口下降达到此时间，判断无进展
+    STARTUP_GRACE_SECONDS = 30,       -- 新任务搬料宽限时间
+    STALL_SECONDS = 30,               -- 无进展基础窗口，增大可容忍更慢的到货
     SLOW_RECIPE_FACTOR = 3,           -- 慢配方至少等待若干倍单次制作时间
     COOLDOWN_SECONDS = 60,            -- 无进展后冷却，期间试别的目标
-    MAX_RUN_SECONDS = 0,              -- 0：不强制轮换；>0：到时间片末尾换其他任务
+    MAX_RUN_SECONDS = 180,           -- 有其他可做任务才轮换；0 关闭，慢配方保护优先
+    MAX_RETRY_FACTOR = 4,           -- 首批无进展且让位后，下次宽限翻倍到此上限
+    SPREAD_GROUPS = true,           -- 轮询首次按 Moon 的 uid 分散起点
     SELECTION_MODE = "round_robin",   -- round_robin轮流；largest_deficit优先最大缺口
 
+    REQUEST_BOXES = 1,              -- 接本组请求线的箱数，按箱分摊原料与剩余缺口
     REQUEST_MODE = "seconds",        -- seconds按产能备料；crafts按固定制作次数
     BUFFER_SECONDS = 10,              -- seconds模式：每台预存约几秒的原料
     FIXED_CRAFTS = 20,                -- crafts模式：每个请求箱备多少次制作
     SPEED_MULTIPLIER = 1.0,           -- 实际速度/该品质基础速度；有插件塔/插件请自行估计
-    MIN_REQUEST_CRAFTS = 5,           -- 最少备料轮数
+    MIN_REQUEST_CRAFTS = 5,           -- 正常缓存下限；收尾、缺料和限额可降到一轮
     MAX_REQUEST_CRAFTS = 200,         -- 最多备料轮数；不再固定上限20
     MAX_REQUEST_PER_ITEM = 2000,      -- 每种原料请求上限，但至少满足单次制作
 
@@ -44,142 +47,206 @@ local C = {
     CACHE_SECONDS = 60,               -- 配方缓存寿命；修改配置后也可用R立即刷新
     MAX_CHECKED_TARGETS = 200,        -- 超过此数量停机，避免异常大任务表
     MAX_NEW_LOOKUPS_PER_POLL = 4,     -- 每次最多新查几种配方，分散开销
-    STATE_VERSION = 201,             -- 改状态结构时增加
+    STATE_VERSION = 300,             -- 改状态结构时增加
 }
 -- ==================== 以下为程序 ====================
+-- 先设 delay，保证所有提前返回的分支都按同一节奏检查恢复条件。
 delay=math.max(1,math.floor(C.POLL_TICKS))
 local tick=game.tick
-if var.schema~=C.STATE_VERSION or var.group_name~=C.GROUP_NAME then
-    var={schema=C.STATE_VERSION,group_name=C.GROUP_NAME,cache={},cooldowns={},
-         current=nil,output_recipe="",cursor="",heartbeat=-1,heartbeat_tick=tick,
-         recipe_names=nil,status="初始化",issues={}}
+local reset=red["@signal-R"]>0 or green[C.LOCAL_RESET_SIGNAL]>0
+-- Moon 保存代码后仍可能保留 var。跨版本、改组名或 R 复位都要丢弃旧任务和原料表。
+if reset or var.schema~=C.STATE_VERSION or var.group_name~=C.GROUP_NAME then
+    var={schema=C.STATE_VERSION,group_name=C.GROUP_NAME,cache={},cooldowns={},retry={},
+         output_recipe="",cursor="",heartbeat=-1,heartbeat_tick=tick,issues={}}
 end
-local result={}
-if var.output_recipe~="" then result["green/~"..var.output_recipe]=1 end
-result["green/@signal-A"]=0
 
+-- 只读取机器原型、已解锁配方和表面属性。游戏对象留在本轮局部变量，避免读档失效。
 local force=_api and _api.game and _api.game.forces[C.FORCE_NAME]
 local p=_api and _api.prototypes
 local surface=_api and _api.game and _api.game.surfaces[C.SURFACE_NAME]
-local machine=p and p.entity[C.MACHINE_NAME]
-local resetting=red["@signal-R"]>0 or green[C.LOCAL_RESET_SIGNAL]>0
-if resetting then
-    var.current=nil;var.cache={};var.cooldowns={};var.recipe_names=nil;var.cursor=""
-    var.status="复位停机"
-    out=result
-    return
-end
+local machine=p and p.entity and p.entity[C.MACHINE_NAME]
 local beat=red["@signal-T"]
-if beat~=var.heartbeat then var.heartbeat=beat;var.heartbeat_tick=tick end
-local stop_reason=nil
-if not force or not p or not surface or not machine or not machine.crafting_categories then
+local count=red["@signal-N"]
+-- 只要心跳值变了就算收到更新，允许计数回绕。用游戏 tick 差处理漏采和轮询间隔变化。
+if beat~=var.heartbeat then
+    var.heartbeat=beat
+    var.heartbeat_tick=tick
+end
+
+-- 联锁先于一切任务计时。旧版正缺口没有原料信息，必须拒绝，避免误认为库存为零。
+local stop_reason
+if reset then stop_reason="复位停机"
+elseif not force or not p or not p.item or not surface or not machine or not machine.crafting_categories then
     stop_reason="接口/阵营/表面/机器型号配置错误"
-elseif red["@signal-V"]~=2 then stop_reason="没有收到V2主广播"
+elseif red["@signal-V"]~=3 then stop_reason="没有收到V3主广播"
 elseif red["@signal-E"]<=0 then stop_reason="主调度未启用"
-elseif tick-var.heartbeat_tick>C.MASTER_TIMEOUT_SECONDS*60 then stop_reason="主心跳超时"
-elseif green[C.LOCAL_STOP_SIGNAL]>0 then stop_reason="本组S暂停" end
+elseif beat<=0 or tick-var.heartbeat_tick>C.MASTER_TIMEOUT_SECONDS*60 then stop_reason="主心跳失联"
+elseif green[C.LOCAL_STOP_SIGNAL]>0 then stop_reason="本组S暂停"
+elseif count<0 or count>C.MAX_CHECKED_TARGETS then stop_reason="目标数量异常"
+elseif count==0 then
+    -- 全厂无需求，丢弃旧冷却和诊断，避免下一批同名订单继承上次缺料惩罚。
+    var.cooldowns={}
+    var.retry={}
+    var.issues={}
+    var.cache={}
+    stop_reason="暂无缺口"
+end
+
+-- 停机和排空时只保留旧配方；运行时仅输出本轮最终配方。
+-- 配方被模组移除后，继续输出旧名称可能导致无效信号。
+if var.output_recipe~="" and force and not force.recipes[var.output_recipe] then
+    var.output_recipe=""
+end
+local result={["green/@signal-A"]=0}
+var.request_crafts=0
 if stop_reason then
     var.current=nil
     var.status=stop_reason
+    if var.output_recipe~="" then result["green/~"..var.output_recipe]=1 end
     out=result
     return
 end
 
-local demands={}
-local keys={}
--- 此总线只有物品信号，不发送recipe信号。V1的pairs(recipe输入)错误不会出现。
-for signal,value in pairs(red) do
-    local key=signal
-    if string.sub(key,1,7)=="normal/" then key=string.sub(key,8) end
-    local name=nil
-    if string.sub(key,1,1)=="#" then name=string.sub(key,2)
-    elseif not string.find(key,"/",1,true) then name=key end
-    if name and p.item[name] and value>0 then
-        local canonical="#"..name
-        if not demands[canonical] then keys[#keys+1]=canonical end
-        demands[canonical]=value
-    end
+-- 同一估算速度同时用于备料量和观察时间。供电和插件效果无法从现有线路精确得知。
+-- 品质名拼错时原型方法可能抛错。捕获该调用，避免上轮的 A=1 和请求滞留。
+local speed_ok,base_speed=pcall(machine.get_crafting_speed,C.MACHINE_QUALITY)
+if not speed_ok or type(base_speed)~="number" or base_speed<=0 or C.SPEED_MULTIPLIER<=0 then
+    var.current=nil
+    var.status="检查机器品质和速度倍率"
+    out=result
+    return
 end
-if #keys>C.MAX_CHECKED_TARGETS then
-    var.current=nil;var.status="目标超过MAX_CHECKED_TARGETS";out=result;return
-end
-table.sort(keys)
-for key,until_tick in pairs(var.cooldowns) do
-    if tick>=until_tick then var.cooldowns[key]=nil end
-end
-for key,_ in pairs(var.cache) do
-    if not demands[key] and (not var.current or var.current.key~=key) then
-        var.cache[key]=nil
-        var.issues[key]=nil
-    end
-end
-
--- 更新当前任务。缺口下降是公共库存增加的估计，不是机器完成反馈。
--- 进展以本任务开始后的最低缺口为准，而不是和上一次轮询比：
--- 否则成品被炮塔/装载器/下游配方持续消耗时，缺口会在高位来回抖动，
--- 每次小幅下降都被当成进展，任务会永远停在同一个物品上。
+local speed=math.max(0.01,base_speed*C.SPEED_MULTIPLIER)
+local boxes=math.max(1,math.floor(C.REQUEST_BOXES))
 local job=var.current
+local stalled=false
+local timeslice=false
+local progressed=false
+local available
 if job then
-    local blocked=green[job.key]
-    blocked=(C.BLACKLIST_NONZERO and blocked~=0) or (not C.BLACKLIST_NONZERO and blocked>0)
+    local deficit=red[job.key]
+    local flag=green[job.key]
+    local blocked=flag>0 or (C.BLACKLIST_NONZERO and flag<0)
     local recipe=force.recipes[job.data.name]
-    if not demands[job.key] or blocked or not recipe or not recipe.enabled then
-        var.current=nil
-        var.status=blocked and "当前成品已拉黑" or "任务补够/取消/配方失效"
-    elseif job.phase=="drain" then
-        if tick>=job.ready_at then
-            job.phase="run";job.started=tick;job.last_progress=tick
-            job.last_deficit=demands[job.key]
-            job.best_deficit=demands[job.key]
-            var.output_recipe=job.data.name
-        end
+    -- 信号可能从正缺口直接变为负库存。完成、撤单、拉黑或科技失效都立即停止。
+    if deficit<=0 or blocked or not recipe or not recipe.enabled then
+        if deficit<=0 then var.retry[job.key]=nil end
+        job=nil
     else
-        local deficit=demands[job.key]
-        if job.best_deficit==nil then job.best_deficit=job.last_deficit or deficit end
-        if deficit<job.best_deficit then
-            job.best_deficit=deficit
-            job.last_progress=tick
+        -- 向上取整得到满足缺口所需轮数，再按最少的整套固体原料向下取整。
+        -- 零可能是机器人已经取货；正数则明确表示这项原料也需要补库，优先停止下游领取。
+        available=math.ceil(deficit/job.data.yield)
+        local protected=false
+        for ingredient,amount in pairs(job.data.solids) do
+            local signal=red[ingredient]
+            if signal>0 then
+                protected=true
+                break
+            end
+            available=math.min(available,math.floor(-signal/amount))
         end
-        job.last_deficit=deficit
-        local speed=math.max(0.01,(machine.get_crafting_speed(C.MACHINE_QUALITY) or 1)*C.SPEED_MULTIPLIER)
-        local slow_wait=job.data.energy/speed*C.SLOW_RECIPE_FACTOR*60
-        local stall_wait=math.max(C.STALL_SECONDS*60,slow_wait)
-        local ready_to_test=tick-job.started>=(C.STARTUP_GRACE_SECONDS*60+stall_wait)
-        local stalled=ready_to_test and tick-job.last_progress>=stall_wait
-        local timeslice=C.MAX_RUN_SECONDS>0 and tick-job.started>=math.max(C.MIN_RUN_SECONDS,C.MAX_RUN_SECONDS)*60
-        if stalled or timeslice then
-            var.cooldowns[job.key]=tick+(stalled and C.COOLDOWN_SECONDS*60 or delay)
-            var.current=nil
-            var.status=stalled and "无进展，已进入冷却" or "时间片结束"
+        if protected then
+            job=nil
+        elseif job.phase=="drain" then
+            -- 尚未发过请求，库存可能被其他组取走，开机前重新验料。
+            if available==0 then
+                job=nil
+            elseif tick>=job.ready_at then
+                job.phase="run"
+                job.started=tick
+                job.last_progress=tick
+                job.best_deficit=deficit
+            end
+        else
+            -- 公共库存抖动不续期；只有缺口创新低才重置计时。
+            if deficit<job.best_deficit then
+                -- 断续供货时，用实际两次进展间隔留出半个周期余量；上限防止一次长停永久拖慢轮换。
+                job.delivery_wait=math.min(C.STALL_SECONDS*math.max(1,C.MAX_RETRY_FACTOR),
+                    (tick-job.last_progress)/60*1.5)
+                progressed=true
+                job.best_deficit=deficit
+                job.last_progress=tick
+                job.has_progress=true
+                var.retry[job.key]=nil
+            end
+            -- 首件先等搬料再等制作。慢配方至少给一整轮，时间片也不得提前中断这段保护。
+            local cycle=job.data.energy/speed
+            local observation=math.max(C.STALL_SECONDS,job.delivery_wait or 0,
+                cycle*C.SLOW_RECIPE_FACTOR,cycle)
+            local startup=C.STARTUP_GRACE_SECONDS*(var.retry[job.key] or 1)
+            local elapsed=tick-job.started
+            stalled=elapsed>=(startup+observation)*60 and tick-job.last_progress>=observation*60
+            timeslice=C.MAX_RUN_SECONDS>0 and elapsed>=math.max(C.MIN_RUN_SECONDS,
+                C.MAX_RUN_SECONDS,startup+observation)*60
         end
     end
 end
 
--- 仅在需要选新任务时查配方；有效运行期间不扫描候选或全部配方。
-if not var.current then
-    local order={}
-    if C.SELECTION_MODE=="largest_deficit" then
-        for _,key in ipairs(keys) do
-            local pos=#order+1
-            for i,other in ipairs(order) do
-                if demands[key]>demands[other] then pos=i;break end
+-- 稳定运行只查本配方。需要选单时再遍历广播，跳过全部负数库存。
+if not job or ((stalled or timeslice) and count>1) then
+    local demands={}
+    local keys={}
+    for signal,value in pairs(red) do
+        if value>0 then
+            local key=signal
+            if string.sub(key,1,7)=="normal/" then key=string.sub(key,8) end
+            if string.sub(key,1,1)~="#" then key="#"..key end
+            if p.item[string.sub(key,2)] and not demands[key] then
+                demands[key]=value
+                keys[#keys+1]=key
             end
-            table.insert(order,pos,key)
         end
-    else
-        for _,key in ipairs(keys) do if key>var.cursor then order[#order+1]=key end end
-        for _,key in ipairs(keys) do if key<=var.cursor then order[#order+1]=key end end
     end
+    -- 只在选单时核对广播完整性。缺口数不符时清输出，等下一份完整广播再试。
+    if #keys~=count then
+        var.current=nil
+        var.status="缺口广播数量不符"
+        out=result
+        return
+    end
+    -- 清理已撤销目标，长期增删目标也不会无限积累缓存；冷却以绝对 tick 计时。
+    for key,until_tick in pairs(var.cooldowns) do
+        if tick>=until_tick or not demands[key] then var.cooldowns[key]=nil end
+    end
+    for key in pairs(var.cache) do
+        if not demands[key] then
+            var.cache[key]=nil
+            var.retry[key]=nil
+            var.issues[key]=nil
+        end
+    end
+    -- 排序后从上次目标的下一项开始，避免固定排第一的物品垄断。首次用 uid 错开各组。
+    -- 即使目标列表增删，也按物品名继续轮询，不依赖不稳定的数组下标。
+    table.sort(keys)
+    local start=1
+    if var.cursor=="" and C.SPREAD_GROUPS then
+        start=1+(tonumber(uid) or 0)%#keys
+    else
+        for i,key in ipairs(keys) do
+            if key>var.cursor then
+                start=i
+                break
+            end
+        end
+    end
+    local lookup_budget=math.max(1,math.floor(C.MAX_NEW_LOOKUPS_PER_POLL))
+    -- 让负缓存覆盖至少一轮全表检查，避免前几项反复过期饿死后面的目标。
+    local cache_ticks=math.max(C.CACHE_SECONDS*60,(math.ceil(#keys/lookup_budget)+1)*delay)
     local new_lookups=0
-    for _,key in ipairs(order) do
-        local forbidden=green[key]
-        forbidden=(C.BLACKLIST_NONZERO and forbidden~=0) or (not C.BLACKLIST_NONZERO and forbidden>0)
-        if not forbidden and not var.cooldowns[key] then
+    local choice
+    local chosen_crafts
+    for offset=0,#keys-1 do
+        local key=keys[1+(start-1+offset)%#keys]
+        local flag=green[key]
+        local forbidden=flag>0 or (C.BLACKLIST_NONZERO and flag<0)
+        -- 本组名单和冷却先过滤，节省查询预算。当前任务不参与候选，避免“切给自己”。
+        if not forbidden and not var.cooldowns[key] and (not job or key~=job.key) then
             local entry=var.cache[key]
-            if not entry or tick-entry.checked>=C.CACHE_SECONDS*60 then
-                if new_lookups<C.MAX_NEW_LOOKUPS_PER_POLL then
+            if not entry or tick-entry.checked>=cache_ticks then
+                if new_lookups<lookup_budget then
                     new_lookups=new_lookups+1
                     local item=string.sub(key,2)
+                    -- 显式路线优先，指定失效时等待修正；避免擅自改用原料或管路不同的配方。
                     local override=C.RECIPE_OVERRIDES[item]
                     local names={override or item}
                     local selected=nil
@@ -188,10 +255,14 @@ if not var.current then
                         local name=names[name_index]
                         local r=force.recipes[name]
                         if r and r.enabled and not r.hidden and not C.RECIPE_BLOCKLIST[name] then
+                            -- 机器必须支持配方分类、固定配方约束和原料槽数。
                             local fit=false
-                            for _,cat in ipairs(r.categories) do if machine.crafting_categories[cat] then fit=true end end
+                            for _,cat in ipairs(r.categories) do
+                                if machine.crafting_categories[cat] then fit=true end
+                            end
                             if machine.fixed_recipe and machine.fixed_recipe.name~=name then fit=false end
                             if machine.ingredient_count and #r.ingredients>machine.ingredient_count then fit=false end
+                            -- 只计保证产出的目标物品。多产物默认跳过，防止无人回收的副产物堵机。
                             local yield=0
                             for _,v in ipairs(r.products) do
                                 if v.type=="item" and v.name==item then
@@ -199,6 +270,7 @@ if not var.current then
                                 end
                             end
                             if yield<=0 or (#r.products>1 and not C.ALLOW_MULTI_PRODUCT) then fit=false end
+                            -- 流体只校验已接管路；物流网络没有罐内读数，不能推断压力或余量。
                             local has_fluid=false
                             for _,v in ipairs(r.ingredients) do
                                 if v.type=="fluid" then
@@ -212,17 +284,27 @@ if not var.current then
                                     if not C.FLUID_OUTPUTS[v.name] then fit=false end
                                 end
                             end
-                            if has_fluid and next(C.FLUID_RECIPE_ALLOWLIST) and not C.FLUID_RECIPE_ALLOWLIST[name] then fit=false end
-                            for _,conditions in ipairs({machine.surface_conditions or {},r.prototype.surface_conditions or {}}) do
+                            if has_fluid and next(C.FLUID_RECIPE_ALLOWLIST)
+                               and not C.FLUID_RECIPE_ALLOWLIST[name] then
+                                fit=false
+                            end
+                            -- 配方和机器各自的星球限制都必须满足。
+                            local limits={machine.surface_conditions or {},r.prototype.surface_conditions or {}}
+                            for _,conditions in ipairs(limits) do
                                 for _,v in ipairs(conditions) do
                                     local actual=surface.get_property(v.property)
                                     if (v.min and actual<v.min) or (v.max and actual>v.max) then fit=false end
                                 end
                             end
                             if fit then
-                                selected={name=name,energy=math.max(0.001,r.energy),ingredients={}}
+                                -- 仅缓存序列化所需字段。相同原料合并后再核算，不能把同一库存用两次。
+                                selected={name=name,energy=math.max(0.001,r.energy),yield=yield,solids={}}
                                 for _,v in ipairs(r.ingredients) do
-                                    selected.ingredients[#selected.ingredients+1]={type=v.type,name=v.name,amount=v.amount}
+                                    if v.type=="item" then
+                                        local ingredient="#"..v.name
+                                        local solids=selected.solids
+                                        solids[ingredient]=(solids[ingredient] or 0)+v.amount
+                                    end
                                 end
                                 break
                             end
@@ -242,6 +324,7 @@ if not var.current then
                         end
                         name_index=name_index+1
                     end
+                    -- 缓存兼容性（包括查无配方），原料库存每次重读，补料恢复无需等缓存过期。
                     entry={checked=tick,data=selected or false}
                     var.cache[key]=entry
                     if selected then var.issues[key]=nil
@@ -251,38 +334,92 @@ if not var.current then
             if entry and entry.data and force.recipes[entry.data.name]
                and force.recipes[entry.data.name].enabled then
                 local data=entry.data
-                local same=var.output_recipe==data.name
-                var.current={key=key,data=data,phase=same and "run" or "drain",
-                    ready_at=tick+C.DRAIN_SECONDS*60,started=tick,last_progress=tick,
-                    last_deficit=demands[key],best_deficit=demands[key]}
-                var.cursor=key
-                break
+                local crafts=math.ceil(demands[key]/data.yield)
+                -- 缺任一固体就跳过整张新单，避免缺一块绿板却搬走所有铁板和齿轮。
+                local missing
+                for ingredient,amount in pairs(data.solids) do
+                    local stock=math.max(0,-red[ingredient])
+                    crafts=math.min(crafts,math.floor(stock/amount))
+                    if stock<amount then
+                        missing=ingredient
+                        break
+                    end
+                end
+                if missing then
+                    var.issues[key]="缺料 "..missing
+                else
+                    var.issues[key]=nil
+                    -- 轮询取首个齐料目标。最大缺口模式单次比较，相同缺口保留轮询顺序。
+                    if not choice or demands[key]>demands[choice] then
+                        choice=key
+                        chosen_crafts=crafts
+                    end
+                    if C.SELECTION_MODE~="largest_deficit" then break end
+                end
             end
         end
     end
+    -- 找到能开工的替代项才撤单。候选查找预算耗尽也保留当前任务。
+    if choice then
+        -- 仅真正停滞并让位的任务进入冷却。首件一直未见时，下一次延长搬运宽限，封顶后维持。
+        if job and stalled then
+            var.cooldowns[job.key]=tick+C.COOLDOWN_SECONDS*60
+            if not job.has_progress then
+                local factor=(var.retry[job.key] or 1)*2
+                var.retry[job.key]=math.min(math.max(1,C.MAX_RETRY_FACTOR),factor)
+            end
+        end
+        local data=var.cache[choice].data
+        -- 同配方恢复无需排空；不同配方先停料并保持旧配方，让出料臂有时间清理。
+        local same=var.output_recipe==data.name
+        job={key=choice,data=data,phase=same and "run" or "drain",
+             ready_at=tick+C.DRAIN_SECONDS*60,started=tick,last_progress=tick,
+             best_deficit=demands[choice]}
+        var.cursor=choice
+        available=chosen_crafts
+        stalled=false
+    end
 end
 
--- 按当前任务重建全部输出。停止/换配方等待时红线请求自然清空。
-job=var.current
+var.current=job
 if job and job.phase=="run" then
     var.output_recipe=job.data.name
-    local speed=math.max(0.01,(machine.get_crafting_speed(C.MACHINE_QUALITY) or 1)*C.SPEED_MULTIPLIER)
+    -- 先算每箱正常产能缓存。固定轮数也受缺口、实际原料和物品上限约束。
     local crafts=C.FIXED_CRAFTS
-    if C.REQUEST_MODE=="seconds" then crafts=math.ceil(C.BUFFER_SECONDS*speed/job.data.energy) end
+    if C.REQUEST_MODE=="seconds" then
+        crafts=math.ceil(C.BUFFER_SECONDS*speed/job.data.energy)
+    end
     local maximum=math.max(1,math.floor(C.MAX_REQUEST_CRAFTS))
     local minimum=math.max(1,math.min(maximum,math.floor(C.MIN_REQUEST_CRAFTS)))
     crafts=math.max(minimum,math.min(maximum,math.floor(crafts)))
-    for _,v in ipairs(job.data.ingredients) do
-        if v.type=="item" then
-            local amount=math.max(v.amount,math.min(C.MAX_REQUEST_PER_ITEM,math.ceil(v.amount*crafts)))
-            local signal="red/#"..v.name
-            result[signal]=(result[signal] or 0)+amount
-        end
+    -- 一种原料触顶时同步缩小整套请求，避免其他原料挤占运力。
+    for _,amount in pairs(job.data.solids) do
+        crafts=math.min(crafts,math.max(1,math.floor(C.MAX_REQUEST_PER_ITEM/amount)))
+    end
+    -- 同线每个请求箱接收相同数值。末批向上取整保证能开工，可能多出不足一箱组的轮数。
+    local remaining=math.ceil(red[job.key]/job.data.yield/boxes)
+    -- 机器人取货也会降低公共库存。首批在途期间保持已发请求，直至进展或超时。
+    local supply=math.ceil(available/boxes)
+    -- 没有能接替的任务时保留一套等料，防止撤单、回收、再请求形成空转。
+    -- 只保护已发出的量，剩余缺口始终具有更高优先级。
+    if stalled then
+        supply=1
+    elseif not progressed and job.requested then
+        supply=math.max(supply,job.requested)
+    end
+    crafts=math.min(crafts,remaining,math.max(1,supply))
+    job.requested=crafts
+    for ingredient,amount in pairs(job.data.solids) do
+        result["red/"..ingredient]=math.ceil(amount*crafts)
     end
     result["green/@signal-A"]=1
-    var.status=C.GROUP_NAME.."：生产 "..job.data.name
     var.request_crafts=crafts
-elseif job then var.status=C.GROUP_NAME.."：换配方停料等待"
-else var.status=C.GROUP_NAME.."：等待可用任务（检查名单/冷却/配方）" end
+    var.status=C.GROUP_NAME..(stalled and "：保留一轮等料 " or "：生产 ")..job.data.name
+elseif job then
+    var.status=C.GROUP_NAME.."：换配方停料等待"
+else
+    var.status=C.GROUP_NAME.."：等待可用任务（检查缺料/名单/冷却/配方）"
+end
+-- 统一在状态更新后写一次配方。提前写旧键会在切换首秒同时输出两个配方。
 if var.output_recipe~="" then result["green/~"..var.output_recipe]=1 end
 out=result
