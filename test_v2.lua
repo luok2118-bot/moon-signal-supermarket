@@ -221,6 +221,84 @@ do
     o=rm(180,stock,targets);rg(180,to_wire(o,'red'),{})
     check(eg.out['green/@signal-A']==0,'master completion propagates stop to group')
 end
+-- 只读设备替身。连线经过中继和环路，模拟 Moon 的隐藏核心、多个请求箱和机器。
+-- 脚本只允许索取已有的两个输出点，不能创建接口、接线、设置配方或直接改物品。
+local function attach(group,boxes,machines)
+    local rig={reads=0,connections=0,units={},boxes={},net={valid=true,all_logistic_robots=64,available_logistic_robots=20}}
+    local force,surface={},{}
+    local function entity(id,kind,name)
+        return {valid=true,unit_number=id,type=kind,name=name,force=force,surface=surface}
+    end
+    local function port(owner,id)
+        return {valid=true,owner=owner,wire_connector_id=id,real_connections={}}
+    end
+    local function link(a,b)
+        table.insert(a.real_connections,{target=b})
+        table.insert(b.real_connections,{target=a})
+    end
+    local root=entity(group.uid or 60,'arithmetic-combinator','mlc')
+    group.uid=root.unit_number
+    rig.root=root
+    rig.red=port(root,3)
+    rig.green=port(root,4)
+    root.get_wire_connector=function(id,create)
+        rig.connections=rig.connections+1
+        if create~=false or (id~=3 and id~=4) then rig.wrong=true;error('wrong port') end
+        if id==3 then return rig.red else return rig.green end
+    end
+    group._api.global={combinators={[group.uid]={e=root}}}
+    group._api.defines={wire_connector_id={combinator_output_red=3,combinator_output_green=4},
+        inventory={chest=1},logistic_member_index={logistic_container=5},
+        entity_status={working=1,item_ingredient_shortage=2,fluid_ingredient_shortage=3,
+            no_power=4,full_output=5,disabled_by_control_behavior=6}}
+    link(rig.red,port(entity(101,'constant-combinator','mlc-core'),1))
+    link(rig.green,port(entity(102,'constant-combinator','mlc-core'),2))
+    rig.relay=port(entity(103,'electric-pole','small-electric-pole'),1)
+    link(rig.red,rig.relay)
+    local last=rig.relay
+    for i=1,boxes do
+        local box=entity(200+i,'logistic-container','requester-chest')
+        box.prototype={logistic_mode='requester'}
+        box.stock={}
+        box.point={valid=true,logistic_network=rig.net,targeted_items_deliver={}}
+        box.get_inventory=function(index)
+            assert(index==1)
+            return {valid=true,get_item_count=function(item)
+                assert(item.quality=='normal')
+                rig.reads=rig.reads+1
+                return box.stock[item.name] or 0
+            end}
+        end
+        box.get_logistic_point=function(index)
+            assert(index==5)
+            return box.point
+        end
+        box.pin=port(box,1)
+        link(last,box.pin)
+        last=box.pin
+        rig.boxes[i]=box
+    end
+    if boxes>0 then link(last,rig.red) end
+    last=rig.green
+    for i=1,machines do
+        local unit=entity(400+i,'assembling-machine','assembling-machine-3')
+        unit.products_finished=0
+        unit.crafting_progress=0
+        unit.status=2
+        unit.get_recipe=function()
+            local name=unit.override or group.var.output_recipe
+            return group._api.game.forces.player.recipes[name],{name='normal'}
+        end
+        unit.pin=port(unit,2)
+        link(last,unit.pin)
+        last=unit.pin
+        rig.units[i]=unit
+    end
+    if machines>1 then link(last,rig.green) end
+    rig.link=link
+    return rig
+end
+
 -- V3 集成：用主控实际输出驱动组，缺料时禁止发出任何半套请求。
 local function system(source)
     local master,broadcast=fixture(master_source)
@@ -254,6 +332,8 @@ do
         assert(o['red/#electronic-circuit']==2 and o['green/@signal-A']==1,'protect in-flight material')
     end
     o=step(63,stock,targets)
+    check(o['red/#iron-plate']==2,'probable pickup keeps the original two kits during extended grace')
+    o=step(123,stock,targets)
     check(o['red/#iron-plate']==1 and group.var.current.key=='#inserter' and not group.var.cooldowns['#inserter'],
         'material loss holds the only order without cooldown')
     o=step(300,stock,targets)
@@ -423,6 +503,7 @@ end
 -- 在途取货导致库存归零可以等待；原料变成需要补库的成品时，保留在途首件，出货后让给上游。
 do
     local g,step=system()
+    local rig=attach(g,1,1)
     local goals={['@signal-E']=1,['#rail']=50,['#iron-stick']=10}
     local stock={['@signal-H']=1,['#iron-stick']=10,['#iron-plate']=30,['#stone']=30,['#steel-plate']=30}
     step(0,stock,goals)
@@ -431,6 +512,7 @@ do
     local o=step(3,stock,goals)
     check(g.var.current.key=='#rail' and o['red/#iron-stick']==1,'keep one kit for the already issued order')
     stock['#rail']=2
+    rig.units[1].products_finished=1
     o=step(4,stock,goals)
     check(g.var.current.key=='#iron-stick' and not o['red/#iron-stick'],'replenishment preempts downstream after delivery')
     o=step(6,stock,goals)
@@ -575,6 +657,23 @@ do
         check(o['green/@signal-A']==0 and not o['red/#iron-plate'] and not g.var.current,
             'failed enumeration clears previous order')
     end
+    -- 存档中的订单仍指向已隐藏原料时，也不能先索引失效的 # 键。
+    do
+        local live,step=fixture(group_source)
+        install(live)
+        local frame=to_wire(output,'red')
+        live.red=wire(live,frame)
+        step(0);step(120)
+        registry['#electronic-circuit']=nil
+        frame['#rail']=20
+        frame['@signal-N']=2
+        frame['#stone']=-20
+        frame['#iron-stick']=-20
+        frame['#steel-plate']=-20
+        local frame2=step(180)
+        check(live.var.current.key=='#rail' and not frame2['red/#electronic-circuit'],'removed signal during active order')
+        registry['#electronic-circuit']=true
+    end
     -- 原料本身缺登记时，跳过这一配方，后面的齐料目标仍能被选择。
     local g,run=fixture(group_source)
     install(g)
@@ -612,9 +711,12 @@ do
         'honor grace and persist shortage across reload and changed bottleneck')
     d['#inserter']=60
     o=run(18*60,bus(d,18*60))
+    check(g.var.current.key=='#inserter' and o['green/@signal-A']==1 and o['red/#iron-plate'],
+        'unverified public deliveries cannot bypass first dispatch grace')
+    o=run(62*60,bus(d,62*60))
     check(g.var.current.key=='#rail' and o['green/@signal-A']==0 and not o['red/#iron-plate'],
-        'at 15 seconds a viable replacement takes over despite external production')
-    o=run(20*60,bus(d,20*60))
+        'fallback still yields on prolonged material shortage')
+    o=run(64*60,bus(d,64*60))
     check(o['green/~rail']==1 and not o['green/~inserter'] and o['red/#stone']>0,
         'replacement starts with clean outputs')
 end
@@ -669,6 +771,9 @@ do
     run(27*60,bus(d,27*60))
     check(g.var.current.key=='#inserter','partial stock cannot bypass first delivery protection')
     run(71*60,bus(d,71*60))
+    check(g.var.current.key=='#inserter' and g.var.current.picked,
+        'initial pickup matches two kits per box and protects delivery without device reads')
+    run(131*60,bus(d,131*60))
     check(g.var.current.key=='#rail' and g.var.cooldowns['#inserter'],'first shortage finally yields with cooldown')
 end
 do
@@ -867,7 +972,8 @@ end
 local function delivery_case(source,product,ingredient,travel,dual)
     local group,step=system(source:gsub('REQUEST_BOXES = 1','REQUEST_BOXES = 4',1))
     local goals={['@signal-E']=1,['#rail']=20,[product]=20}
-    if dual then goals['#iron-stick']=4 end
+    local rig
+    if dual then goals['#iron-stick']=4;rig=attach(group,4,4) end
     local stock={['@signal-H']=1,['#iron-stick']=4,['#iron-plate']=100,['#stone']=10,
         ['#steel-plate']=10,['#iron-gear-wheel']=40,['#fast-transport-belt']=4,['#electronic-circuit']=4}
     local flight,arrival
@@ -894,6 +1000,7 @@ local function delivery_case(source,product,ingredient,travel,dual)
             assert(o['green/~'..item:sub(2)]==1,'delivery to wrong recipe')
             local previous=group.var.last_switch
             stock[item]=1
+            if rig then rig.units[1].products_finished=1 end
             step(sec+1,stock,goals)
             return sec,returns,group.var,previous
         end
@@ -911,9 +1018,14 @@ do
     check(second==37 and returns==0 and state.current.key=='#iron-stick',
         'dual target can finish the first delivery before upstream takes priority')
     second,returns,state,previous=delivery_case(group_source,'#inserter','#electronic-circuit',85)
-    check(second==221 and returns==2 and not state.retry['#inserter'],'extended retry allows late delivery')
+    check(second==87 and returns==0 and not previous,'85 second delivery protected even in signals-only mode')
+    check(state.current.picked and not state.retry['#inserter'],'matching stock drop gets one bounded grace')
+    local g,run=fixture(group_source)
+    local orders={['#inserter']=20,['#rail']=20}
+    for _,s in ipairs({0,2,62}) do run(s*60,bus(orders,s*60)) end
+    previous=g.var.last_switch
     check(previous.reason=='首批超时' and previous.seconds==60
-        and previous.to=='#inserter','switch diagnostics record cause and time since enabling')
+        and previous.to=='#rail','switch diagnostics record cause and time since enabling')
 end
 do
     -- 验证保护窗口不能压过用户指令、主控联锁或任务撤销。
@@ -933,6 +1045,452 @@ do
         check(not g.var.current and not o['red/#iron-plate'] and o['green/@signal-A']==0,
             'first delivery interrupted by '..flag)
     end
+end
+
+-- 只有该箱对应的普通品质原料计入在途。按秒注入延迟接单、配送、最后落箱、开工和完工。
+-- 中途换配方会让机器人退料并从零排队，因此这个模型可以直接检验“来不及送”的反馈循环。
+local oil_source=assert(io.open('group_lubricant.lua')):read('*a')
+local function delayed_model(source,key,raw,wait,travel)
+    local g,run=fixture(source)
+    local rig=attach(g,4,4)
+    local target='#'..key
+    local started,sent,landed,done,returns=nil,nil,nil,0,0
+    local previous,changes
+    changes=0
+    local orders={['#rail']=1000,[target]=1000}
+    for t=0,wait+travel+90 do
+        rig.net.available_logistic_robots=t<wait+2 and 0 or 8
+        local box=rig.boxes[1]
+        if started then
+            if not sent and t>=started+wait+1 then
+                sent=t
+                orders['#'..raw]=0
+                box.point.targeted_items_deliver={{name=raw,quality='normal',count=1}}
+            end
+            if sent and t>=sent+travel and not landed then
+                landed=t
+                box.point.targeted_items_deliver={}
+                for name,amount in pairs(g.var.current.data.solids) do box.stock[name:sub(2)]=amount end
+            elseif landed and t==landed+1 then
+                box.stock={}
+                rig.units[1].crafting_progress=.4
+            elseif landed and t==landed+2 then
+                rig.units[1].crafting_progress=0
+                rig.units[1].products_finished=1
+                done=1
+            end
+        end
+        -- 别组持续出货，公共缺口每秒都变小。本组进度只能由自己的设备证明。
+        orders[target]=1000-t
+        local o=run(t*60,bus(orders,t*60))
+        if t==20 then g.var=copy_saved(g.var) end
+        if o['green/@signal-A']==1 then
+            if previous and g.var.output_recipe~=previous then changes=changes+1 end
+            previous=g.var.output_recipe
+        end
+        if started and done==0 and not o['red/#'..raw] then
+            returns=returns+1
+            started,sent,landed=nil,nil,nil
+            orders['#'..raw]=-10000
+            box.point.targeted_items_deliver={}
+        end
+        if not started and o['red/#'..raw] then started=t end
+        if done==1 then
+            return returns,changes,t,g.var.feedback.finished,rig
+        end
+    end
+    return returns,changes,-1,false,rig
+end
+do
+    for _,v in ipairs({{group_source,'inserter','electronic-circuit',0,85},
+                        {group_source,'inserter','electronic-circuit',245,210},
+                        {oil_source,'express-transport-belt','fast-transport-belt',0,215}}) do
+        local returns,changes,second,local_done,rig=delayed_model(table.unpack(v))
+        check(returns==0 and changes==0 and second==v[4]+v[5]+5 and local_done,
+            'uninterrupted '..v[2]..' delivery, wait='..v[4]..', travel='..v[5])
+        check(not rig.wrong and rig.reads>0,'output-only queries without creation')
+        print('Delivery model: '..v[2]..' queue '..v[4]..'s, flight '..v[5]..'s, finished '..second..
+            's, '..returns..' returns, '..changes..' recipe changes')
+    end
+end
+
+local function wired(source,n,d)
+    local g,run=fixture(source or group_source)
+    local rig=attach(g,n,n)
+    local demand=d or {['#inserter']=5000,['#rail']=5000}
+    local function step(t,flags)
+        return run(t*60,bus(demand,t*60),flags or {})
+    end
+    step(0)
+    return g,rig,step,demand,run
+end
+do
+    -- 设备充足时首单、持续生产和收尾都按实际产能给量，不能一律限制为一套。
+    local g,rig,step,d=wired(group_source,10)
+    local o=step(2)
+    check(g.var.feedback.boxes==10 and g.var.feedback.machines==10 and o['red/#iron-plate']==25,
+        'automatic box count through relays and cycles keeps full 10 second buffer')
+    step(3)
+    local reads=rig.connections
+    for t=4,181 do
+        rig.units[1].products_finished=t-3
+        local frame=step(t)
+        assert(frame['red/#iron-plate']==25 and frame['green/@signal-A']==1 and frame['green/~inserter']==1,
+            'healthy production interrupted at '..t)
+    end
+    check(rig.connections-reads<=88 and g.var.current.produced,'sample every five seconds on healthy runs')
+    print('Healthy model: 10 machines, 178 productive polls, '..(rig.connections-reads)/2 ..
+        ' device samples, all requests at 25 crafts per box')
+    rig.units[1].products_finished=180
+    o=step(182)
+    check(o['green/@signal-A']==0 and g.var.current.key=='#rail' and g.var.last_switch.reason=='时间片',
+        'healthy 180 second time slice hands off at completed cycle')
+    local h,r,t,dem=wired(group_source,4)
+    t(2);t(3);r.units[1].products_finished=1;t(4)
+    dem['#inserter']=5
+    check(t(5)['red/#iron-plate']==2,'sample skipping still enforces the remaining demand per box')
+    dem['#inserter']=0
+    check(t(6)['green/@signal-A']==0 and h.var.current.key=='#rail','completion checked even between samples')
+end
+
+do
+    -- 运力从零恢复。正常下单后才出现繁忙时也不能撤掉已发的请求。
+    local g,r,step,d=wired(group_source,2)
+    r.net.available_logistic_robots=0
+    check(step(2)['red/#iron-plate']==1,'busy dispatch starts small')
+    r.net.all_logistic_robots=0
+    step(3000)
+    check(g.var.current.key=='#inserter' and g.var.feedback.offline==2,'no robots cannot cause endless switching')
+    r.net.all_logistic_robots=3;r.net.available_logistic_robots=1
+    check(step(3001)['red/#iron-plate']==25 and g.var.current.key=='#inserter','robot recovery restores buffer before retry')
+    r.net.available_logistic_robots=0
+    check(step(3002)['red/#iron-plate']==25,'last free robot now busy cannot shrink a dispatched order')
+end
+
+do
+    -- 部分原料送错箱时不能跨箱拼套。无关货物、错误品质都不能帮助续期。
+    local g,r,step,d=wired(group_source,2)
+    step(2)
+    d['#electronic-circuit']=0
+    r.boxes[1].stock={['iron-gear-wheel']=1,['iron-plate']=1}
+    r.boxes[2].stock={['electronic-circuit']=1}
+    r.boxes[1].point.targeted_items_deliver={{name='electronic-circuit',quality='rare',count=1},
+        {name='stone',quality='normal',count=5}}
+    step(3)
+    local f=g.var.feedback
+    check(f.inbound==0 and f.covered==0 and f.ready==0 and f.fill==3,'split and non-normal deliveries rejected')
+    step(62)
+    check(g.var.current.key=='#rail','split boxes with no necessary shipments yield after startup')
+end
+do
+    local g,r,step,d=wired(group_source,1)
+    step(2)
+    d['#electronic-circuit']=0
+    r.boxes[1].stock={['iron-gear-wheel']=1,['iron-plate']=1}
+    local point=r.boxes[1].point
+    local pending={{name='electronic-circuit',quality='normal',count=42}}
+    point.targeted_items_deliver=pending
+    step(3)
+    check(g.var.feedback.covered==1 and g.var.feedback.inbound==1 and g.var.feedback.ready==0,'inbound capped to one useful kit')
+    point.targeted_items_deliver={}
+    step(60)
+    point.targeted_items_deliver=pending
+    step(61)
+    point.targeted_items_deliver={}
+    step(62)
+    check(g.var.current.key=='#inserter','one missed dispatch sample does not cause a return')
+    point.targeted_items_deliver=pending
+    for t=63,302 do
+        if t%2==0 then point.targeted_items_deliver={} else point.targeted_items_deliver=pending end
+        step(t)
+        assert(g.var.current.key=='#inserter')
+    end
+    point.targeted_items_deliver=pending
+    step(303)
+    check(g.var.current.key=='#rail' and g.var.cooldowns['#inserter'],'stuck or flickering dispatch expires once')
+end
+do
+    local g,r,step,d=wired(group_source,1)
+    step(2)
+    d['#electronic-circuit']=0
+    r.boxes[1].point.targeted_items_deliver={{name='electronic-circuit',quality='normal',count=1}}
+    step(3)
+    step(302)
+    r.boxes[1].point.targeted_items_deliver={}
+    r.boxes[1].stock={['iron-gear-wheel']=1,['iron-plate']=1,['electronic-circuit']=1}
+    step(303)
+    check(g.var.feedback.ready==1 and g.var.current.key=='#inserter','arrival at deadline receives handover time')
+    r.boxes[1].stock={}
+    step(304)
+    r.boxes[1].stock={['iron-gear-wheel']=1,['iron-plate']=1,['electronic-circuit']=1}
+    step(318)
+    check(g.var.current.key=='#rail','unchanged fill high water mark cannot extend grace forever')
+end
+
+-- 断电/出料堵塞与缺流体分开处理。全组堵死换配方无益，单机停机不能拖累其他机器。
+do
+    for _,status in ipairs({4,5,6}) do
+        local g,r,step,d=wired(group_source,2)
+        step(2)
+        for _,unit in ipairs(r.units) do unit.status=status end
+        step(3)
+        local o=step(600)
+        check(g.var.feedback.blocked==2 and o['red/#iron-plate']==1 and o['green/~inserter']==1,
+            'blocked machines keep one kit and avoid rotations '..status)
+        r.units[2].status=1
+        o=step(601)
+        check(g.var.feedback.blocked==1 and o['red/#iron-plate']==25 and o['green/~inserter']==1,
+            'one machine recovers with fresh dispatch grace '..status)
+        r.units[2].crafting_progress=.3
+        step(632)
+        check(g.var.current.key=='#inserter','motion on a single machine holds recipe')
+    end
+    local g,r,step,d=wired(oil_source,2,{['#express-transport-belt']=500,['#rail']=500})
+    step(2)
+    for _,unit in ipairs(r.units) do unit.status=3 end
+    local recipes=g._api.game.forces.player.recipes
+    recipes['oil-part']=recipe('oil-part',recipes['express-transport-belt'].ingredients,{material('oil-part',1)},
+        {'crafting-with-fluid'})
+    g._api.prototypes.item['oil-part']={}
+    d['#oil-part']=10
+    d['#rail']=nil
+    step(3)
+    local o=step(62)
+    check(g.var.feedback.dry==2 and g.var.current.key=='#express-transport-belt' and
+        o['red/#iron-gear-wheel']==10 and not o['red/=lubricant'] and g.var.issues['#oil-part']=='缺料 =lubricant',
+        'no switch from one starved oil recipe to another')
+    d['#rail']=300
+    step(63)
+    check(g.var.current.key=='#rail' and g.var.last_switch.reason=='机器缺流体','dry machines take a solid alternative')
+end
+do
+    -- 机器缓慢爬升超过时间片，期间原料被其他组抢走。避免半途撤掉正在做的配方。
+    local g,r,step,d=wired(group_source,3)
+    step(2)
+    step(3)
+    d['#iron-plate']=0
+    for t=4,430 do
+        r.units[3].crafting_progress=(t-3)/430
+        r.units[2].override='rail'
+        r.units[2].products_finished=t
+        local o=step(t)
+        assert(o['green/~inserter']==1 and o['green/@signal-A']==1 and not g.var.current.produced)
+    end
+    check(g.var.feedback.moving and not g.var.feedback.finished,'wrong recipe counters do not prove output')
+    r.units[3].products_finished=1
+    r.units[3].crafting_progress=0
+    step(431)
+    check(g.var.current.key=='#rail' and g.var.last_switch.seconds==429,'productive handoff after first actual completion')
+end
+do
+    -- 有真实首件后恢复短断料计时，另一组的出货也不能推迟交接。
+    local g,r,step,d=wired(group_source,2)
+    step(2);step(3)
+    r.units[1].products_finished=90
+    step(4)
+    d['#iron-plate']=0
+    step(5)
+    d['#inserter']=300
+    r.units[1].products_finished=0
+    r.units[2].unit_number=991
+    r.units[2].products_finished=100
+    step(19)
+    check(not g.var.feedback.finished and g.var.current.key=='#inserter','new machines and rolled counters start a fresh baseline')
+    step(20)
+    check(g.var.current.key=='#rail' and g.var.last_switch.reason=='生产中缺料','real production followed by 15 s shortage')
+end
+do
+    -- 低储备时预备不能在已分派的配送落箱前过早抽走分散原料，也不能被假配送无限卡住。
+    for _,arrive in ipairs({true,false}) do
+        local g,r,step,d=wired(group_source,4,{['#inserter']=80,['#electronic-circuit']=-4})
+        step(2)
+        d['#electronic-circuit']=0
+        r.boxes[1].point.targeted_items_deliver={{name='electronic-circuit',quality='normal',count=1}}
+        local o=step(7)
+        check(o['green/@signal-A']==0 and o['red/#iron-plate']==1,'extend priming only while delivery exists')
+        if arrive then
+            r.boxes[1].point.targeted_items_deliver={}
+            r.boxes[1].stock={['iron-gear-wheel']=1,['iron-plate']=1,['electronic-circuit']=1}
+            o=step(8)
+        else o=step(37) end
+        check(o['green/@signal-A']==1 and g.var.current.phase=='run','release priming on complete kit or cap')
+    end
+end
+
+do
+    -- 跨订单退避也适用于不同物品，不能靠不断换新品重置等待。长等后仍尊重新目标。
+    local g,run=fixture(group_source)
+    local d={['#copper-cable']=20,['#inserter']=10,['#rail']=50}
+    for _,sec in ipairs({0,2,62,64,124,126,306,425}) do run(sec*60,bus(d,sec*60)) end
+    check(g.var.current.key=='#rail' and g.var.empty_starts==2 and g.var.current.started==126*60,
+        'two empty starts protect a third order beyond time slice')
+    run(426*60,bus(d,426*60))
+    check(g.var.current.key=='#copper-cable','longer fallback still bounded when a viable alternative exists')
+end
+do
+    -- 排空期间新单消失，不能让旧单带着冷却空等。读档后同样只恢复合法订单。
+    for _,mode in ipairs({'cancel','blacklist','stock','lock','both'}) do
+        local g,run=fixture(group_source)
+        local d={['#inserter']=500,['#rail']=500}
+        for _,t in ipairs({0,2,62}) do run(t*60,bus(d,t*60)) end
+        check(g.var.current.key=='#rail' and g.var.current.resume.key=='#inserter','drain keeps a single rollback candidate')
+        g.var=copy_saved(g.var)
+        d['#electronic-circuit']=0
+        local flags={}
+        if mode=='cancel' then d['#rail']=nil
+        elseif mode=='blacklist' then flags['#rail']=1
+        elseif mode=='stock' then d['#stone']=0
+        elseif mode=='lock' then g._api.game.forces.player.recipes.rail.enabled=false
+        else flags['#rail']=1;flags['#inserter']=1 end
+        local o=run(63*60,bus(d,63*60),flags)
+        if mode=='both' then
+            check(not g.var.current and o['green/@signal-A']==0 and not o['red/#iron-plate'],'never restore forbidden order')
+        else
+            check(g.var.current.key=='#inserter' and not g.var.cooldowns['#inserter'] and not g.var.current.resume
+               and o['green/@signal-A']==1 and o['red/#iron-plate'] and not o['red/#stone'],'rollback '..mode)
+        end
+    end
+end
+
+do
+    -- 可选只读接口不可用、某条线跨组或规模异常，不能读一半箱数就照此发单。
+    for _,fault in ipairs({'throw','foreign','other-moon','limit','invalid','inventory','point','recipe'}) do
+        local src=fault=='limit' and group_source:gsub('WIRE_LIMIT = 128','WIRE_LIMIT = 3',1) or group_source
+        local g,run=fixture(src:gsub('REQUEST_BOXES = 1','REQUEST_BOXES = 3',1))
+        local r=attach(g,2,2)
+        if fault=='throw' then r.root.get_wire_connector=function()error('API')end
+        elseif fault=='foreign' then r.boxes[2].force={}
+        elseif fault=='other-moon' then g._api.global.combinators[r.boxes[2].unit_number]={e=r.boxes[2]}
+        elseif fault=='invalid' then r.boxes[2].pin.valid=false
+        elseif fault=='inventory' then r.boxes[1].get_inventory=function()error('inventory')end
+        elseif fault=='point' then r.boxes[1].get_logistic_point=function()error('point')end
+        elseif fault=='recipe' then r.units[2].get_recipe=function()error('recipe')end end
+        local d={['#inserter']=30}
+        run(0,bus(d,0))
+        local o=run(120,bus(d,120))
+        local fallback=fault~='inventory' and fault~='point' and fault~='recipe'
+        check(o['red/#iron-plate']==(fallback and 10 or 15) and not r.wrong,'safe local read fallback '..fault)
+        check(type(copy_saved(g.var))=='table','persist only simple values '..fault)
+    end
+end
+
+do
+    -- 当请求已经分派时依然要优先停机，低频采样也不能遮住控制信号。
+    for _,reason in ipairs({'pause','reset','off','master-reset','blacklist','frozen','version','cancel','recipe'}) do
+        local g,r,step,d,run=wired(group_source,1,{['#inserter']=50})
+        step(2)
+        r.boxes[1].point.targeted_items_deliver={{name='iron-plate',quality='normal',count=1}}
+        step(3)
+        local flags={}
+        local frame=bus(d,1200)
+        if reason=='pause' then flags['@signal-S']=1
+        elseif reason=='reset' then flags['@signal-R']=1
+        elseif reason=='off' then frame['@signal-E']=0
+        elseif reason=='master-reset' then frame['@signal-R']=1
+        elseif reason=='blacklist' then flags['#inserter']=-1
+        elseif reason=='frozen' then frame=bus(d,180)
+        elseif reason=='version' then frame['@signal-V']=2
+        elseif reason=='cancel' then frame=bus({},1200)
+        else g._api.game.forces.player.recipes.inserter.enabled=false end
+        local o=run(1200,frame,flags)
+        check(not g.var.current and o['green/@signal-A']==0 and not o['red/#iron-plate'],'override delivery hold '..reason)
+    end
+end
+
+do
+    local g,r,step,d=wired(group_source,2)
+    step(2)
+    d['#electronic-circuit']=0
+    r.boxes[1].point.targeted_items_deliver={{name='iron-plate',quality='normal',count=3}}
+    step(3)
+    check(g.var.feedback.inbound==1 and not g.var.feedback.useful,'surplus iron does not solve a missing circuit')
+    step(62)
+    check(g.var.current.key=='#rail','stale non-bottleneck dispatch cannot hold a blocked order')
+end
+
+do
+    local g,r,step,d=wired(group_source,1)
+    step(2)
+    d['#electronic-circuit']=0
+    for t=3,62 do
+        r.units[1].crafting_progress=t%2==1 and .25 or 0
+        step(t)
+    end
+    check(g.var.current.key=='#rail','progress reset oscillation cannot indefinitely delay a real shortage')
+end
+
+do
+    local g,r,step,d=wired(group_source,1)
+    step(2);step(3)
+    r.units[1].crafting_progress=.65
+    step(181)
+    local o=step(182)
+    check(o['green/@signal-A']==1 and o['green/~inserter']==1,'single motion gap at time slice does not abort production')
+    r.units[1].products_finished=1
+    r.units[1].crafting_progress=0
+    step(185)
+    check(g.var.current.key=='#rail','motion grace ends at confirmed completion')
+end
+
+-- 多组连线与设备异常交错，库存、配送、断电、流体、停机、配方状态和读档各用不同周期。
+-- 这里只验证允许的输出、有限快照与恢复；注入的设备值不代表真实游戏吞吐量。
+do
+    local polls,running,stopped,finishes=0,0,0,0
+    for i=1,12 do
+        local g,run=fixture(i%2==0 and oil_source or group_source)
+        g.uid=60+i
+        local rig=attach(g,10,10)
+        for second=0,1199 do
+            local t=second+i*31
+            local d={['#inserter']=500-(t%107),['#rail']=t%177<145 and 500 or 0,
+                     ['#express-transport-belt']=300,['#slow-item']=20,
+                     ['#iron-plate']=t%79<14 and 0 or -800,['#stone']=t%61<18 and -9 or -500,
+                     ['#fast-transport-belt']=t%101<28 and 0 or -300}
+            local frame=bus(d,t*60)
+            if t%281==0 then frame['@signal-E']=0 end
+            local flags={['@signal-S']=t%173==0 and 1 or 0,['#inserter']=t%137<9 and -1 or 0}
+            rig.net.available_logistic_robots=t%113<23 and 0 or 15
+            local active=g.var.current
+            for j=1,10 do
+                local u,b=rig.units[j],rig.boxes[j]
+                u.status=t%197<12 and 4 or (t%53<10 and 5 or 2)
+                if active and active.data.name=='express-transport-belt' and t%211<80 then u.status=3 end
+                if active and active.phase=='run' and u.status==2 and t%277<130 and (t+j)%7==0 then
+                    u.products_finished=u.products_finished+1
+                end
+                b.stock={['iron-plate']=(t+j)%2,['iron-gear-wheel']=(t+j)%8}
+                b.point.targeted_items_deliver=(t+j)%3==0 and
+                    {{name='electronic-circuit',quality='normal',count=1}} or {}
+            end
+            if t%67==0 then g.var=copy_saved(g.var) end
+            local o=run(t*60,frame,flags)
+            polls=polls+1
+            local job=g.var.current
+            local recipes=0
+            if frame['@signal-E']==0 or flags['@signal-S']==1 then
+                assert(not job and o['green/@signal-A']==0)
+                stopped=stopped+1
+            end
+            for k,v in pairs(o) do
+                if k:sub(1,7)=='green/~' then recipes=recipes+1 end
+                if k:sub(1,4)=='red/' then
+                    assert(job and (job.phase=='run' or job.phase=='prime') and k:sub(5,5)=='#')
+                    assert(v==job.data.solids[k:sub(5)]*job.requested and v>0 and v%1==0)
+                    assert(job.requested<=math.ceil(frame[job.key]/job.data.yield/10))
+                end
+            end
+            assert(recipes<=1 and not rig.wrong)
+            if o['green/@signal-A']==1 then
+                assert(job and job.phase=='run' and frame[job.key]>0 and (flags[job.key] or 0)==0)
+                assert(o['green/~'..job.data.name]==1 and not job.resume)
+                running=running+1
+                if job.produced then finishes=finishes+1 end
+            end
+            if job and job.resume then assert(job.phase=='drain' and not job.resume.resume) end
+        end
+    end
+    check(polls==14400 and stopped>100 and running>9000 and finishes>5000,'wired fault cycles recover and produce')
+    print('Wired fault model: '..polls..' polls, '..running..' enabled, '..stopped..' forced stops')
 end
 
 -- 同一主控、30 组共享广播。只模拟信号，库存序列独立注入，不假设机器人已经送达。

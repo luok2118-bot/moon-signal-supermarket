@@ -1,31 +1,44 @@
-Moon Logic V3.1.1 / 2026-12-31
+Moon Logic V3.2.0 / 2026-12-31
 python3 run_tests.py (Lua 5.4 shared library, offline)
-Shared bus: 30 groups x 1 box x 3600 polls, 0 priming polls, 79040 enabled polls
-Shared bus: 30 groups x 10 boxes x 3600 polls, 6479 priming polls, 36775 enabled polls
-PASS: 179 V3 offline Lua integration assertions
 
-The two stock and demand traces differ. The stress loops check signal and stop
-invariants for 216000 group polls. A separate four-box model deliberately sends
-ingredients to different boxes first. It produces 0 complete kits without priming
-and 4 with a five-second priming window under that specific delivery schedule.
-Inventory and heartbeat changes are injected. No actual bot delivery, pipe flow,
-in-game Moon sandbox, or Factorio UPS measurements are included.
+Delivery model: inserter queue 0s, flight 85s, finished 90s, 0 returns, 0 recipe changes
+Delivery model: inserter queue 245s, flight 210s, finished 460s, 0 returns, 0 recipe changes
+Delivery model: express-transport-belt queue 0s, flight 215s, finished 220s, 0 returns, 0 recipe changes
+Healthy model: 10 machines, 178 productive polls, 40.0 device samples, all requests at 25 crafts per box
+Wired fault model: 14400 polls, 13731 enabled, 135 forced stops
+Shared bus: 30 groups x 1 boxes x 3600 polls, 0 priming polls, 79113 enabled polls
+Shared bus: 30 groups x 10 boxes x 3600 polls, 4936 priming polls, 40078 enabled polls
+PASS: 268 V3 offline Lua integration assertions
 
-Additional offline reproduction with Moon Logic 2 control.lua input functions
-(chilla55/Moon-Logic-2 b4a42c81cc4f542ef19ff12e0d1b2a503fa1209a).
-Mock circuit contains hero-turret-1-for-gun-turret with only its recipe registered.
-V3.0: reproduced #item != ~recipe. V3.0.1: valid inserter order preserved.
+The checks above include 216,000 shared-bus group polls and 14,400 separate
+wired group polls with mock entities and periodically injected faults. A poll
+is one invocation of one child. Counts of enabled polls are not item output.
+The timed delivery model injects assignment, travel, unloading and a completion
+counter change. Removing a needed request before arrival would return the load.
+The 245 s + 210 s case has separate queue and travel timers. A new assignment
+does not indefinitely renew the travel timer. The 85 s signals-only model
+finishes its first delivery at 87 s without cancellation (V3.1.1 needed two
+returns and a retry until 221 s under the same pickup/return schedule).
 
-V3.0.3 sustained shortage probe, material disappears at second 3:
-- Available alternative: release at 18 s, new recipe enabled at 20 s.
-- Sole job, no progress: one kit at 62 s, still enabled at 300 s.
-- After 3600 s, waiting continues until an eligible alternative has materials.
-- Four boxes, one kit: no order.
-- Tests include simulated reload, other groups delivering and a slow recipe.
+Cases include partial and split deliveries, non-normal quality, stalled and
+flickering assignments, late unloading, stock loss, another group producing,
+incomplete replacement orders, slow or oscillating progress, counted products
+after reload or machine replacement, full output, no power, no robots, missing
+fluid, cooldown, cancellation, blacklist, lost heartbeat, disconnected or
+oversized device graphs, missing item signals, and a signals-only fallback.
+Both group scripts share the same program body. No master change.
 
-V3.1.1 scripted pickup and return model, four requesters, two active targets:
-- 35 s pickup-to-delivery latency, ordinary and oil groups: first delivery at
-  second 37, zero cancellations. V3.1.0 had 17 recipe starts and no delivery in 360 s.
-- 85 s latency: two returns, successful delivery at second 221 after retry.
-- An ingredient also registered as a target no longer cancels the initial shipment.
-Delivery completion is simulated. No real production or robot trips were measured.
+Additional one-off offline comparisons on this revision, outside the test runner
+- Compared all red and green output keys to commit 6bd58e4 for 3,600 one-second
+  polls. Ten boxes and ten machines. Both deficits decline by one per second,
+  all solid stocks ample. Identical commands on every poll, 3,560 enabled polls,
+  19 recipe changes and 89,000 summed requested rounds per box for each version.
+  New version performed 868 device samples. This is a comparison of controller
+  outputs under a prescribed trace, not measured production or game performance.
+- Moon Logic 2 0.1.12 input functions from chilla55/Moon-Logic-2 commit
+  b4a42c81cc4f542ef19ff12e0d1b2a503fa1209a with a mock circuit containing
+  hero-turret-1-for-gun-turret with only its recipe registered. The valid
+  inserter order survived the collision. Moon input source reproduction passed.
+
+No real Factorio save was run. The mock does not verify live LuaObject behavior,
+wire topology, circuit latency, robot pathfinding, fluid supply or UPS.
