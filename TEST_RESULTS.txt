@@ -1,9 +1,13 @@
-Moon Logic V3.0.3 / 2026-12-31
+Moon Logic V3.1.0 / 2026-12-31
 python3 run_tests.py (Lua 5.4 shared library, offline)
-Shared bus: 30 groups x 3600 polls, 1311 recipe starts/changes, 79014 enabled polls
-PASS: 141 V3 offline Lua integration assertions
+Shared bus: 30 groups x 1 box x 3600 polls, 0 priming polls, 79014 enabled polls
+Shared bus: 30 groups x 10 boxes x 3600 polls, 7589 priming polls, 33514 enabled polls
+PASS: 166 V3 offline Lua integration assertions
 
-The stress loop checks output and stop invariants on each of 108000 group polls.
+The two stock and demand traces differ. The stress loops check signal and stop
+invariants for 216000 group polls. A separate four-box model deliberately sends
+ingredients to different boxes first. It produces 0 complete kits without priming
+and 4 with a five-second priming window under that specific delivery schedule.
 Inventory and heartbeat changes are injected. No actual bot delivery, pipe flow,
 in-game Moon sandbox, or Factorio UPS measurements are included.
 

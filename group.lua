@@ -1,4 +1,4 @@
--- V3.0.3：黑名单组执行器。整段粘贴到每组 Moon，不加 /c。
+-- V3.1.0：黑名单组执行器。整段粘贴到每组 Moon，不加 /c。
 -- 输入红：V3主Moon缺口和原料广播；输入绿：本组黑名单常量（物品非零=禁止）。
 -- 输出绿：配方+A启停；输出红：各请求箱的原料请求。没有回传线路。
 
@@ -28,6 +28,11 @@ local C = {
     SELECTION_MODE = "round_robin",   -- round_robin轮流；largest_deficit优先最大缺口
 
     REQUEST_BOXES = 1,              -- 接本组请求线的箱数，按箱分摊原料与剩余缺口
+    -- 以下四项仅用于多箱组。按最缺的固体原料折算每箱能做多少轮，不受成品缺口大小影响。
+    NORMAL_ROUNDS = 3,               -- 每箱不足此轮数时，优先让给储备更足的目标
+    PLENTY_ROUNDS = 10,              -- 每箱达到此轮数时优先级最高，同档沿用轮询或最大缺口
+    MAX_SUPPLY_SKIPS = 3,            -- 齐料候选被跳过这么多次后优先处理，防止小批量长期等候
+    PRIME_SECONDS = 5,               -- 低储备开工前先每箱请求一套，A=0 暂停进料。设 0 关闭
     REQUEST_MODE = "seconds",        -- seconds按产能备料；crafts按固定制作次数
     BUFFER_SECONDS = 10,              -- seconds模式：每台预存约几秒的原料
     FIXED_CRAFTS = 20,                -- crafts模式：每个请求箱备多少次制作
@@ -48,7 +53,7 @@ local C = {
     CACHE_SECONDS = 60,               -- 配方缓存寿命；修改配置后也可用R立即刷新
     MAX_CHECKED_TARGETS = 200,        -- 超过此数量停机，避免异常大任务表
     MAX_NEW_LOOKUPS_PER_POLL = 4,     -- 每次最多新查几种配方，分散开销
-    STATE_VERSION = 302,             -- 改状态结构时增加
+    STATE_VERSION = 310,             -- 改状态结构时增加
 }
 -- ==================== 以下为程序 ====================
 -- 先设 delay，保证所有提前返回的分支都按同一节奏检查恢复条件。
@@ -120,6 +125,9 @@ if not speed_ok or type(base_speed)~="number" or base_speed<=0 or C.SPEED_MULTIP
 end
 local speed=math.max(0.01,base_speed*C.SPEED_MULTIPLIER)
 local boxes=math.max(1,math.floor(C.REQUEST_BOXES))
+local normal=math.max(1,math.floor(C.NORMAL_ROUNDS))
+local plenty=math.max(normal,math.floor(C.PLENTY_ROUNDS))
+local coverage=plenty
 local job=var.current
 local can_yield=false
 local stalled=false
@@ -147,17 +155,24 @@ if job then
                 break
             end
             local per_box=math.floor(-signal/(amount*boxes))
+            coverage=math.min(coverage,per_box)
             if per_box==0 then missing=ingredient end
             available=math.min(available,per_box)
         end
         if protected then
             job=nil
-        elseif job.phase=="drain" then
-            -- 尚未发过请求，库存可能被其他组取走，开机前重新验料。
-            if available==0 then
+        elseif job.phase=="drain" or job.phase=="prime" then
+            -- 排空时尚未发请求，要重验库存。预备时机器人可能已取货，保持这一套请求。
+            if job.phase=="drain" and available==0 then
                 job=nil
             elseif tick>=job.ready_at then
+                -- 预备结束再计生产时间，避免把主动停臂的几秒当作生产停滞。
                 job.phase="run"
+                if missing then
+                    job.missing=missing
+                    job.short_since=tick
+                    var.issues[job.key]="缺料 "..missing
+                end
                 job.started=tick
                 job.last_progress=tick
                 job.best_deficit=deficit
@@ -279,7 +294,11 @@ if not job or (can_yield and count>1) then
     local cache_ticks=math.max(C.CACHE_SECONDS*60,(math.ceil(#keys/lookup_budget)+1)*delay)
     local new_lookups=0
     local choice
-    local chosen_crafts
+    local chosen_crafts,chosen_coverage
+    local best_rank=0
+    local eligible={}
+    local pending=false
+    local largest=C.SELECTION_MODE=="largest_deficit"
     for offset=0,#keys-1 do
         local key=keys[1+(start-1+offset)%#keys]
         local flag=green[key]
@@ -373,23 +392,27 @@ if not job or (can_yield and count>1) then
                         name_index=name_index+1
                     end
                     -- 缓存兼容性（包括查无配方），原料库存每次重读，补料恢复无需等缓存过期。
-                    entry={checked=tick,data=selected or false}
+                    entry={checked=tick,data=selected or false,skips=entry and entry.skips or 0}
                     var.cache[key]=entry
                     if selected then var.issues[key]=nil
                     else var.issues[key]="无已解锁且兼容的配方/流体条件，或原料信号未登记" end
-                else entry=nil end
+                else
+                    pending=true
+                    entry=nil
+                end
             end
             if entry and entry.data and force.recipes[entry.data.name]
                and force.recipes[entry.data.name].enabled then
                 local data=entry.data
-                local crafts=math.ceil(demands[key]/data.yield/boxes)
+                -- 先比较库存覆盖轮数，再用实际需求限制请求量，小尾单也能正常参选。
+                local rounds=math.huge
                 -- 缺任一固体就跳过整张新单，避免缺一块绿板却搬走所有铁板和齿轮。
                 local missing
                 for ingredient,amount in pairs(data.solids) do
                     local stock=math.max(0,-red[ingredient])
                     -- 每个箱子至少要分到一套。库存不足整组一轮时，先试下一张单。
                     local per_box=math.floor(stock/(amount*boxes))
-                    crafts=math.min(crafts,per_box)
+                    rounds=math.min(rounds,per_box)
                     if per_box==0 then
                         missing=ingredient
                         break
@@ -399,19 +422,41 @@ if not job or (can_yield and count>1) then
                     var.issues[key]="缺料 "..missing
                 else
                     var.issues[key]=nil
-                    -- 轮询取首个齐料目标。最大缺口模式单次比较，相同缺口保留轮询顺序。
-                    if not choice or demands[key]>demands[choice] then
-                        choice=key
-                        chosen_crafts=crafts
+                    -- 同一请求线只能发一种请求量。优先选择材料富余的配方，降低分散风险。
+                    local rank=3
+                    if boxes>1 then
+                        eligible[key]=entry
+                        if entry.skips>=math.max(1,C.MAX_SUPPLY_SKIPS) then
+                            rank=4
+                        elseif rounds<normal then
+                            rank=1
+                        elseif rounds<plenty then
+                            rank=2
+                        end
                     end
-                    if C.SELECTION_MODE~="largest_deficit" then break end
+                    if rank>best_rank or (rank==best_rank and largest and demands[key]>demands[choice]) then
+                        choice=key
+                        best_rank=rank
+                        chosen_coverage=rounds
+                        chosen_crafts=math.min(rounds,math.ceil(demands[key]/data.yield/boxes))
+                    end
+                    if not largest and (boxes==1 or rank==4) then break end
                 end
             end
         end
     end
     -- 只有通过名单、配方、冷却和整组原料检查的候选才能接替。没找到就继续等，
     -- 后续轮询仍会检查新增需求、补料和名单变化，无需重新计时。
-    if choice then
+    -- 新查配方预算有限。较弱的候选先等下一轮查完，避免只看前几种就抢走稀缺原料。
+    if choice and (not pending or best_rank>=3) then
+        -- 只在实际派单时累计让位次数，等待和轮询本身不会抬高优先级。
+        for key,entry in pairs(eligible) do
+            if key==choice then
+                entry.skips=0
+            else
+                entry.skips=math.min(entry.skips+1,math.max(1,C.MAX_SUPPLY_SKIPS))
+            end
+        end
         -- 只给齐料却无进展且真正让位的任务冷却。缺料单在补齐后即可重新参选。
         if job and stalled and not job.missing then
             var.cooldowns[job.key]=tick+math.max(delay,C.COOLDOWN_SECONDS*60)
@@ -429,12 +474,19 @@ if not job or (can_yield and count>1) then
              ready_at=tick+C.DRAIN_SECONDS*60,started=tick,last_progress=tick,
              best_deficit=demands[choice]}
         var.cursor=choice
+        coverage=chosen_coverage
         available=chosen_crafts
     end
 end
 
+-- 只在首次发单且整组原料偏少时预备一次。请求箱仍按红线收货，绿线 A 暂停机器和
+-- 进料臂，减少最早到货的箱子被立刻取空又补货的机会。时间到即启动，不假定已全部送达。
+if job and job.phase=="run" and not job.requested and boxes>1 and coverage<normal and C.PRIME_SECONDS>0 then
+    job.phase="prime"
+    job.ready_at=tick+math.ceil(C.PRIME_SECONDS*60)
+end
 var.current=job
-if job and job.phase=="run" then
+if job and (job.phase=="run" or job.phase=="prime") then
     var.output_recipe=job.data.name
     -- 先算每箱正常产能缓存。固定轮数也受缺口、实际原料和物品上限约束。
     local crafts=C.FIXED_CRAFTS
@@ -450,7 +502,7 @@ if job and job.phase=="run" then
     end
     -- 没有替代任务时一直等。无进展窗口到期后每箱留一套，减少占料并接住迟到的配送。
     -- 宽限期间保留已有请求；有进展时重新核算，始终受剩余需求限制。
-    if stalled then
+    if job.phase=="prime" or stalled then
         available=1
     elseif job.missing then
         local remaining=math.ceil(red[job.key]/job.data.yield/boxes)
@@ -461,9 +513,11 @@ if job and job.phase=="run" then
     for ingredient,amount in pairs(job.data.solids) do
         result["red/"..ingredient]=math.ceil(amount*crafts)
     end
-    result["green/@signal-A"]=1
     var.request_crafts=crafts
-    if job.missing then
+    if job.phase=="run" then result["green/@signal-A"]=1 end
+    if job.phase=="prime" then
+        var.status=C.GROUP_NAME.."：每箱预备一套 "..job.data.name
+    elseif job.missing then
         local seconds=math.floor((tick-job.short_since)/60)
         var.status=C.GROUP_NAME.."：等料 "..job.missing.." "..seconds.."秒"
     elseif stalled then

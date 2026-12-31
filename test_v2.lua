@@ -655,12 +655,15 @@ do
     d['#electronic-circuit']=-11
     run(240,bus(d,240))
     o=run(360,bus(d,360))
-    check(o['red/#electronic-circuit']==2 and o['red/#iron-plate']==2,
+    check(o['green/@signal-A']==0 and o['red/#electronic-circuit']==1 and o['red/#iron-plate']==1,
+        'low stock starts with a single kit while feed arms are stopped')
+    o=run(660,bus(d,660))
+    check(o['green/@signal-A']==1 and o['red/#electronic-circuit']==2 and o['red/#iron-plate']==2,
         'eleven kits yield only two full rounds per box')
     d['#electronic-circuit']=-3
     d['#rail']=100
-    run(420,bus(d,420))
-    run(22*60,bus(d,22*60))
+    run(720,bus(d,720))
+    run(27*60,bus(d,27*60))
     check(g.var.current.key=='#rail','positive but insufficient stock counts as group shortage')
 end
 do
@@ -735,12 +738,130 @@ do
         'waiting ends immediately when demand is removed')
 end
 
--- 同一主控、30 组共享广播。只模拟信号，库存序列独立注入，不假设机器人已经送达。
+-- 每个箱子的原料轮数决定优先级，缺口和实际请求量独立计算。
 do
+    local source=group_source:gsub('REQUEST_BOXES = 1','REQUEST_BOXES = 10',1)
+    local d={['#inserter']=1000,['#rail']=1,['#electronic-circuit']=-29,['#stone']=-30}
+    local g,run=fixture(source)
+    run(0,bus(d,0))
+    check(g.var.current.key=='#rail','three rounds outrank two even for a small remaining order')
+    local o=run(120,bus(d,120))
+    check(o['red/#stone']==1 and o['green/@signal-A']==1,'abundant tail does not trigger low-stock priming')
+    d['#electronic-circuit']=-99
+    d['#stone']=-100
+    g,run=fixture(source:gsub('SELECTION_MODE = "round_robin"','SELECTION_MODE = "largest_deficit"',1))
+    run(0,bus(d,0))
+    check(g.var.current.key=='#rail','ten rounds outrank nine in largest deficit mode')
+    d['#electronic-circuit']=-100
+    g,run=fixture(source:gsub('SELECTION_MODE = "round_robin"','SELECTION_MODE = "largest_deficit"',1))
+    run(0,bus(d,0))
+    check(g.var.current.key=='#inserter','same supply tier respects largest deficit')
+    d['#electronic-circuit']=-10
+    g,run=fixture(source:gsub('MAX_NEW_LOOKUPS_PER_POLL = 4','MAX_NEW_LOOKUPS_PER_POLL = 1',1))
+    o=run(0,bus(d,0))
+    check(not g.var.current and not o['red/#iron-plate'],'defer thin stock until next lookup')
+    run(60,bus(d,60))
+    check(g.var.current.key=='#rail','later abundant target discovered under lookup budget')
+    g,run=fixture(source)
+    for i=1,3 do
+        local t=i*6000
+        run(t,bus(d,t),{})
+        check(g.var.current.key=='#rail','abundant task wins before skip limit')
+        run(t+120,bus(d,t+120))
+        run(t+180,bus(d,t+180),{['@signal-S']=1})
+    end
+    run(24000,bus(d,24000),{})
+    check(g.var.current.key=='#inserter','three real bypasses raise priority across cache refreshes')
+end
+
+-- 模拟分散配送。三种料分别优先送到不同箱，每秒每种送一件。
+-- 进料臂开启时立即取走，关闭时该箱保留货物，后续配送会找其他空箱。
+local function split_delivery(prime_seconds)
+    local source=group_source:gsub('REQUEST_BOXES = 1','REQUEST_BOXES = 4',1)
+        :gsub('PRIME_SECONDS = 5','PRIME_SECONDS = '..prime_seconds,1)
+    local g,run=fixture(source)
+    local stock={['#iron-plate']=4,['#electronic-circuit']=4,['#iron-gear-wheel']=4}
+    local boxes,machines={},{}
+    for i=1,4 do boxes[i]={};machines[i]={} end
+    for second=0,7 do
+        local d={['#inserter']=40}
+        for k,v in pairs(stock) do d[k]=-v end
+        local o=run(second*60,bus(d,second*60))
+        for start,key in ipairs({'#iron-plate','#electronic-circuit','#iron-gear-wheel'}) do
+            for offset=0,3 do
+                local box=boxes[1+(start-1+offset)%4]
+                if stock[key]>0 and (box[key] or 0)<(o['red/'..key] or 0) then
+                    box[key]=(box[key] or 0)+1
+                    stock[key]=stock[key]-1
+                    break
+                end
+            end
+        end
+        if o['green/@signal-A']==1 then
+            for i,box in ipairs(boxes) do
+                for key,count in pairs(box) do
+                    machines[i][key]=(machines[i][key] or 0)+count
+                    box[key]=0
+                end
+            end
+        end
+    end
+    local complete=0
+    for _,m in ipairs(machines) do
+        if m['#iron-plate'] and m['#electronic-circuit'] and m['#iron-gear-wheel'] then
+            complete=complete+1
+        end
+    end
+    return complete
+end
+check(split_delivery(0)==0,'adversarial delivery fragments the four kits without priming')
+check(split_delivery(5)==4,'staged requests keep four complete kits in this delivery model')
+
+do
+    local oil=assert(io.open('group_lubricant.lua')):read('*a')
+    local source=oil:gsub('REQUEST_BOXES = 1','REQUEST_BOXES = 10',1)
+    local g,run=fixture(source)
+    local d={['#express-transport-belt']=80,['#iron-gear-wheel']=-100,['#fast-transport-belt']=-10}
+    run(0,bus(d,0))
+    local o=run(120,bus(d,120))
+    check(o['red/#iron-gear-wheel']==10 and o['red/#fast-transport-belt']==1 and
+        not o['red/=lubricant'] and o['green/@signal-A']==0,'oil group primes one correctly scaled kit')
+    d['#iron-gear-wheel']=0
+    d['#fast-transport-belt']=0
+    local saved=copy_saved(g.var)
+    g,run=fixture(source)
+    g.var=saved
+    o=run(360,bus(d,360))
+    check(o['red/#iron-gear-wheel']==10 and o['green/@signal-A']==0,'reload retains priming when bots collect stock')
+    o=run(420,bus(d,420))
+    check(o['green/@signal-A']==1 and g.var.current.started==420 and o['red/#iron-gear-wheel']==10,
+        'start after staging with in-flight material')
+    o=run(60000,bus(d,60000))
+    check(o['green/@signal-A']==1 and o['red/#iron-gear-wheel']==10,'no alternative keeps waiting')
+    d['#rail']=40
+    run(60060,bus(d,60060))
+    check(g.var.current.key=='#rail','waiting oil group can yield to a later order')
+end
+do
+    local source=group_source:gsub('REQUEST_BOXES = 1','REQUEST_BOXES = 4',1)
+    local d={['#rail']=20,['#steel-plate']=-5}
+    for _,flag in ipairs({'@signal-S','@signal-R','#rail'}) do
+        local g,run=fixture(source)
+        run(0,bus(d,0))
+        run(120,bus(d,120))
+        local o=run(180,bus(d,180),{[flag]=1})
+        check(not g.var.current and not o['red/#stone'] and o['green/@signal-A']==0,
+            'interrupt priming with '..flag)
+    end
+end
+
+-- 同一主控、30 组共享广播。只模拟信号，库存序列独立注入，不假设机器人已经送达。
+for _,boxes in ipairs({1,10}) do
+    local source=group_source:gsub('REQUEST_BOXES = 1','REQUEST_BOXES = '..boxes,1)
     local master,send=fixture(master_source)
     local groups={}
     for i=1,30 do
-        local group,run=fixture(group_source)
+        local group,run=fixture(source)
         group.uid=i
         groups[i]={state=group,run=run}
     end
@@ -748,6 +869,7 @@ do
         ['#electronic-circuit']=30,['#stone']=30,['#iron-stick']=10,['#steel-plate']=20}
     local targets={['@signal-E']=1,['#rail']=50,['#inserter']=100,['#slow-item']=5}
     local first={}
+    local priming=0
     local changes=0
     local enabled=0
     local frame
@@ -755,13 +877,13 @@ do
         local tick=second*60
         local phase=second%300
         -- 交替缺料，撤销并恢复目标，加入持续消耗、负库存和库存信号丢失。
-        stock['#electronic-circuit']=phase<50 and 2 or 0
+        stock['#electronic-circuit']=phase<50 and 2*boxes or 0
         stock['#stone']=phase<150 and 30 or -1
         stock['#iron-plate']=phase<200 and 100 or 0
         stock['#rail']=(second%40)*2
         stock['#inserter']=math.floor(second/40)%3
         stock['@signal-H']=phase==245 and 0 or 1
-        targets['#slow-item']=phase<250 and 5 or 0
+        targets['#slow-item']=phase<(boxes==1 and 250 or 30) and 5 or 0
         targets['@signal-E']=phase==258 and 0 or 1
         targets['@signal-R']=phase==273 and 1 or 0
         if phase<110 or phase>130 then frame=to_wire(send(tick,stock,targets),'red') end
@@ -772,11 +894,19 @@ do
                 ['@signal-S']=(second+i)%167==0 and 1 or 0}
             local output=group.run(tick,frame,flags)
             if second==0 then first[state.var.current.key]=true end
+            local job=state.var.current
+            local preloading=job and job.phase=='prime'
+            if preloading then
+                assert(output['green/@signal-A']==0 and state.var.request_crafts==1,'incorrect priming output')
+                assert(output['green/~'..job.data.name]==1 and frame[job.key]>0,'stale priming recipe')
+                priming=priming+1
+            end
             local recipe_count=0
             for signal,value in pairs(output) do
                 if signal:sub(1,7)=='green/~' then recipe_count=recipe_count+1 end
                 if signal:sub(1,5)=='red/#' then
-                    assert(output['green/@signal-A']==1 and value>0 and value%1==0,'orphan or partial request')
+                    assert((preloading or output['green/@signal-A']==1) and value>0 and value%1==0,
+                        'orphan or partial request')
                     local ingredient=signal:sub(5)
                     assert(value==state.var.current.data.solids[ingredient]*state.var.request_crafts,
                         'ingredient mismatch')
@@ -784,21 +914,25 @@ do
             end
             assert(recipe_count<=1,'overlapping recipes')
             if phase>=120 and phase<=130 or phase==245 or phase==258 or phase==273 or flags['@signal-S']==1 then
-                assert(output['green/@signal-A']==0,'interlock failure')
+                assert(output['green/@signal-A']==0 and state.var.request_crafts==0,'interlock failure')
             end
             if output['green/@signal-A']==1 then
-                local job=state.var.current
                 assert(recipe_count==1 and output['green/~'..job.data.name]==1,'missing recipe')
                 assert((flags[job.key] or 0)==0 and frame[job.key]>0,'invalid order')
-                assert(state.var.request_crafts<=math.ceil(frame[job.key]/job.data.yield),'tail overflow')
+                assert(state.var.request_crafts<=math.ceil(frame[job.key]/job.data.yield/boxes),'tail overflow')
                 if old~=state.var.output_recipe then changes=changes+1 end
                 enabled=enabled+1
             end
         end
     end
-    check(first['#rail'] and first['#inserter'] and first['#slow-item'],'uid distributes initial orders')
+    if boxes==1 then
+        check(first['#rail'] and first['#inserter'] and first['#slow-item'],'uid distributes initial orders')
+    else
+        check(first['#slow-item'] and not first['#rail'] and not first['#inserter'],'rank full stock first')
+        check(priming>0,'multi-box groups reached priming under load')
+    end
     check(changes>30 and enabled>10000,'groups recover during repeated fault cycles')
     check(master.counts.recipe_scans==0,'master never traverses recipe catalogue')
-    print('Shared bus: 30 groups x 3600 polls, '..changes..' recipe starts/changes, '..enabled..' enabled polls')
+    print('Shared bus: 30 groups x '..boxes..' boxes x 3600 polls, '..priming..' priming polls, '..enabled..' enabled polls')
 end
 print('PASS: '..n..' V3 offline Lua integration assertions')
