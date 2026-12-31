@@ -1,4 +1,4 @@
--- V3.1.0：黑名单组执行器。整段粘贴到每组 Moon，不加 /c。
+-- V3.1.1：黑名单组执行器。整段粘贴到每组 Moon，不加 /c。
 -- 输入红：V3主Moon缺口和原料广播；输入绿：本组黑名单常量（物品非零=禁止）。
 -- 输出绿：配方+A启停；输出红：各请求箱的原料请求。没有回传线路。
 
@@ -17,11 +17,11 @@ local C = {
 
     DRAIN_SECONDS = 2,                -- 换配方先停料、清请求的等待时间
     MIN_RUN_SECONDS = 10,             -- 时间片轮换前的最短运行；补够/拉黑/停机立即停止
-    STARTUP_GRACE_SECONDS = 30,       -- 新任务搬料宽限时间
-    SHORTAGE_GRACE_SECONDS = 15,      -- 整组断料后先等在途货，超过此时间可让给其他齐料任务
+    STARTUP_GRACE_SECONDS = 30,       -- 首次搬料宽限，另加无进展窗口，防止在途撤单
+    SHORTAGE_GRACE_SECONDS = 15,      -- 已有进展后的断料宽限；首批仍受搬料和制作时间保护
     STALL_SECONDS = 30,               -- 无进展基础窗口，增大可容忍更慢的到货
     SLOW_RECIPE_FACTOR = 3,           -- 慢配方至少等待若干倍单次制作时间
-    COOLDOWN_SECONDS = 60,            -- 齐料无进展且已换单后，旧任务冷却时间
+    COOLDOWN_SECONDS = 60,            -- 首批超时或齐料停滞，实际换单后旧任务冷却时间
     MAX_RUN_SECONDS = 180,           -- 有其他可做任务才轮换；0 关闭，慢配方保护优先
     MAX_RETRY_FACTOR = 4,           -- 首批无进展且让位后，下次宽限翻倍到此上限
     SPREAD_GROUPS = true,           -- 轮询首次按 Moon 的 uid 分散起点
@@ -53,7 +53,7 @@ local C = {
     CACHE_SECONDS = 60,               -- 配方缓存寿命；修改配置后也可用R立即刷新
     MAX_CHECKED_TARGETS = 200,        -- 超过此数量停机，避免异常大任务表
     MAX_NEW_LOOKUPS_PER_POLL = 4,     -- 每次最多新查几种配方，分散开销
-    STATE_VERSION = 310,             -- 改状态结构时增加
+    STATE_VERSION = 311,             -- 改状态结构时增加
 }
 -- ==================== 以下为程序 ====================
 -- 先设 delay，保证所有提前返回的分支都按同一节奏检查恢复条件。
@@ -133,6 +133,7 @@ local can_yield=false
 local stalled=false
 local progressed=false
 local available
+local waiting_first=false
 if job then
     local deficit=red[job.key]
     local flag=green[job.key]
@@ -152,6 +153,8 @@ if job then
             local signal=red[ingredient]
             if signal>0 then
                 protected=true
+                missing=ingredient
+                available=0
                 break
             end
             local per_box=math.floor(-signal/(amount*boxes))
@@ -159,7 +162,10 @@ if job then
             if per_box==0 then missing=ingredient end
             available=math.min(available,per_box)
         end
-        if protected then
+        -- 机器人取走最后一批原料时，该原料也可能立刻触发自己的补库目标。
+        -- 尚未发单时让上游先做；已经发出的首批只保留一套，给在途料一次完成机会。
+        -- 一旦成品缺口创新低，原料仍在补库就停止下游继续领料。
+        if protected and (not job.requested or job.has_progress or deficit<job.best_deficit) then
             job=nil
         elseif job.phase=="drain" or job.phase=="prime" then
             -- 排空时尚未发请求，要重验库存。预备时机器人可能已取货，保持这一套请求。
@@ -169,6 +175,7 @@ if job then
                 -- 预备结束再计生产时间，避免把主动停臂的几秒当作生产停滞。
                 job.phase="run"
                 if missing then
+                    waiting_first=true
                     job.missing=missing
                     job.short_since=tick
                     var.issues[job.key]="缺料 "..missing
@@ -209,11 +216,12 @@ if job then
             local timeslice=C.MAX_RUN_SECONDS>0 and elapsed>=math.max(C.MIN_RUN_SECONDS,
                 C.MAX_RUN_SECONDS,startup+observation)*60
 
-            -- 超时只允许寻找替代目标。找到能开工的下一单前，保留当前配方和物流请求。
-            -- 实际缺料走独立的在途宽限，其他组的出货不能让本组错过换单机会。
+            -- 取货后公共库存可能先归零，成品稍后才到。首批缺料不能绕过搬料和制作窗口。
+            -- 有过进展后恢复较短的断料宽限；没有可替代目标时仍保留当前单。
+            waiting_first=not job.has_progress and not stalled
             if missing then
                 local grace=math.max(C.SHORTAGE_GRACE_SECONDS,cycle)
-                can_yield=tick-job.short_since>=grace*60
+                can_yield=not waiting_first and tick-job.short_since>=grace*60
             else
                 can_yield=stalled or timeslice
             end
@@ -457,8 +465,17 @@ if not job or (can_yield and count>1) then
                 entry.skips=math.min(entry.skips+1,math.max(1,C.MAX_SUPPLY_SKIPS))
             end
         end
-        -- 只给齐料却无进展且真正让位的任务冷却。缺料单在补齐后即可重新参选。
-        if job and stalled and not job.missing then
+        -- 记录最近一次让位的原因和实际启用时长，方便现场区分物流超时与正常轮换。
+        if job then
+            local reason="时间片"
+            if not job.has_progress then reason="首批超时"
+            elseif job.missing then reason="生产中缺料"
+            elseif stalled then reason="产出停滞" end
+            var.last_switch={from=job.key,to=choice,reason=reason,seconds=math.floor((tick-job.started)/60)}
+        end
+        -- 首批超时无论公共库存是否充足都要冷却并延长下次宽限，避免两张单反复互换。
+        -- 已有进展的普通断料仍可在原料补齐后重新参选。
+        if job and stalled and (not job.missing or not job.has_progress) then
             var.cooldowns[job.key]=tick+math.max(delay,C.COOLDOWN_SECONDS*60)
             var.issues[job.key]="无进展，已让位冷却"
             if not job.has_progress then
@@ -467,6 +484,7 @@ if not job or (can_yield and count>1) then
             end
         end
         stalled=false
+        waiting_first=false
         local data=var.cache[choice].data
         -- 同配方恢复无需排空；不同配方先停料并保持旧配方，让出料臂有时间清理。
         local same=var.output_recipe==data.name
@@ -502,7 +520,7 @@ if job and (job.phase=="run" or job.phase=="prime") then
     end
     -- 没有替代任务时一直等。无进展窗口到期后每箱留一套，减少占料并接住迟到的配送。
     -- 宽限期间保留已有请求；有进展时重新核算，始终受剩余需求限制。
-    if job.phase=="prime" or stalled then
+    if job.phase=="prime" or stalled or (job.missing and red[job.missing]>0) then
         available=1
     elseif job.missing then
         local remaining=math.ceil(red[job.key]/job.data.yield/boxes)
@@ -519,7 +537,8 @@ if job and (job.phase=="run" or job.phase=="prime") then
         var.status=C.GROUP_NAME.."：每箱预备一套 "..job.data.name
     elseif job.missing then
         local seconds=math.floor((tick-job.short_since)/60)
-        var.status=C.GROUP_NAME.."：等料 "..job.missing.." "..seconds.."秒"
+        local label=waiting_first and "：等首批到货 " or "：等料 "
+        var.status=C.GROUP_NAME..label..job.missing.." "..seconds.."秒"
     elseif stalled then
         var.status=C.GROUP_NAME.."：等待产出，保留一轮 "..job.data.name
     else

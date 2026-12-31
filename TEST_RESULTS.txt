@@ -1,8 +1,8 @@
-Moon Logic V3.1.0 / 2026-12-31
+Moon Logic V3.1.1 / 2026-12-31
 python3 run_tests.py (Lua 5.4 shared library, offline)
-Shared bus: 30 groups x 1 box x 3600 polls, 0 priming polls, 79014 enabled polls
-Shared bus: 30 groups x 10 boxes x 3600 polls, 7589 priming polls, 33514 enabled polls
-PASS: 166 V3 offline Lua integration assertions
+Shared bus: 30 groups x 1 box x 3600 polls, 0 priming polls, 79040 enabled polls
+Shared bus: 30 groups x 10 boxes x 3600 polls, 6479 priming polls, 36775 enabled polls
+PASS: 179 V3 offline Lua integration assertions
 
 The two stock and demand traces differ. The stress loops check signal and stop
 invariants for 216000 group polls. A separate four-box model deliberately sends
@@ -22,3 +22,10 @@ V3.0.3 sustained shortage probe, material disappears at second 3:
 - After 3600 s, waiting continues until an eligible alternative has materials.
 - Four boxes, one kit: no order.
 - Tests include simulated reload, other groups delivering and a slow recipe.
+
+V3.1.1 scripted pickup and return model, four requesters, two active targets:
+- 35 s pickup-to-delivery latency, ordinary and oil groups: first delivery at
+  second 37, zero cancellations. V3.1.0 had 17 recipe starts and no delivery in 360 s.
+- 85 s latency: two returns, successful delivery at second 221 after retry.
+- An ingredient also registered as a target no longer cancels the initial shipment.
+Delivery completion is simulated. No real production or robot trips were measured.

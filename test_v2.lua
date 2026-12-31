@@ -420,7 +420,7 @@ do
     check(master(0,{['@signal-H']=1},d)['red/@signal-E']==0,'201 targets stop master')
 end
 
--- 在途取货导致库存归零可以等待；原料变成需要补库的成品时应停止下游取货。
+-- 在途取货导致库存归零可以等待；原料变成需要补库的成品时，保留在途首件，出货后让给上游。
 do
     local g,step=system()
     local goals={['@signal-E']=1,['#rail']=50,['#iron-stick']=10}
@@ -429,11 +429,14 @@ do
     check(step(2,stock,goals)['red/#iron-stick']==10,'inactive target available to downstream')
     stock['#iron-stick']=2
     local o=step(3,stock,goals)
-    check(g.var.current.key=='#iron-stick' and not o['red/#iron-stick'],'replenishment preempts downstream')
-    o=step(5,stock,goals)
+    check(g.var.current.key=='#rail' and o['red/#iron-stick']==1,'keep one kit for the already issued order')
+    stock['#rail']=2
+    o=step(4,stock,goals)
+    check(g.var.current.key=='#iron-stick' and not o['red/#iron-stick'],'replenishment preempts downstream after delivery')
+    o=step(6,stock,goals)
     check(o['red/#iron-plate']==4 and not o['green/~rail'],'upstream ingredient is explicitly targeted')
     g._api.prototypes.entity['assembling-machine-3'].get_crafting_speed=function() error('bad quality') end
-    o=step(6,stock,goals)
+    o=step(7,stock,goals)
     check(o['green/@signal-A']==0 and not o['red/#iron-plate'],'bad speed lookup releases outputs')
 end
 
@@ -664,7 +667,9 @@ do
     d['#rail']=100
     run(720,bus(d,720))
     run(27*60,bus(d,27*60))
-    check(g.var.current.key=='#rail','positive but insufficient stock counts as group shortage')
+    check(g.var.current.key=='#inserter','partial stock cannot bypass first delivery protection')
+    run(71*60,bus(d,71*60))
+    check(g.var.current.key=='#rail' and g.var.cooldowns['#inserter'],'first shortage finally yields with cooldown')
 end
 do
     local oil=assert(io.open('group_lubricant.lua')):read('*a')
@@ -697,6 +702,8 @@ do
     local o=run(98*60,bus(d,98*60))
     check(o['green/@signal-A']==1 and g.var.current.key=='#slow-item','allow a full 96 second slow cycle')
     run(99*60,bus(d,99*60))
+    check(g.var.current.key=='#slow-item','first delivery also protects slow observation window')
+    run(320*60,bus(d,320*60))
     check(g.var.current.key=='#rail','slow protection expires on a sustained outage')
 end
 
@@ -852,6 +859,79 @@ do
         local o=run(180,bus(d,180),{[flag]=1})
         check(not g.var.current and not o['red/#stone'] and o['green/@signal-A']==0,
             'interrupt priming with '..flag)
+    end
+end
+
+-- 送货闭环：取货后可用量归零。红线请求过早撤销时模拟回收原料，再次下单重新计时。
+-- 每种配方独占一项短缺原料。只有保持请求直至送达、配方匹配且 A=1 才计为产出。
+local function delivery_case(source,product,ingredient,travel,dual)
+    local group,step=system(source:gsub('REQUEST_BOXES = 1','REQUEST_BOXES = 4',1))
+    local goals={['@signal-E']=1,['#rail']=20,[product]=20}
+    if dual then goals['#iron-stick']=4 end
+    local stock={['@signal-H']=1,['#iron-stick']=4,['#iron-plate']=100,['#stone']=10,
+        ['#steel-plate']=10,['#iron-gear-wheel']=40,['#fast-transport-belt']=4,['#electronic-circuit']=4}
+    local flight,arrival
+    local returns=0
+    for sec=0,360 do
+        local o=step(sec,stock,goals)
+        if flight and not o['red/'..flight] then
+            stock[flight]=stock[flight]+4
+            flight=nil
+            returns=returns+1
+        end
+        if not flight then
+            for _,key in ipairs({'#iron-stick',ingredient}) do
+                if o['red/'..key] and stock[key]>=4 then
+                    stock[key]=stock[key]-4
+                    flight=key
+                    arrival=sec+travel
+                    break
+                end
+            end
+        end
+        if flight and sec>=arrival and o['green/@signal-A']==1 then
+            local item=flight=='#iron-stick' and '#rail' or product
+            assert(o['green/~'..item:sub(2)]==1,'delivery to wrong recipe')
+            local previous=group.var.last_switch
+            stock[item]=1
+            step(sec+1,stock,goals)
+            return sec,returns,group.var,previous
+        end
+    end
+    error('no completed delivery within 360 seconds')
+end
+
+do
+    local second,returns,state,previous=delivery_case(group_source,'#inserter','#electronic-circuit',35)
+    check(second==37 and returns==0 and not previous,'35 s delivery survives initial shortage')
+    local oil=assert(io.open('group_lubricant.lua')):read('*a')
+    second,returns,state,previous=delivery_case(oil,'#express-transport-belt','#fast-transport-belt',35)
+    check(second==37 and returns==0 and not previous,'oil group waits for first red belts')
+    second,returns,state,previous=delivery_case(group_source,'#rail','#iron-stick',35,true)
+    check(second==37 and returns==0 and state.current.key=='#iron-stick',
+        'dual target can finish the first delivery before upstream takes priority')
+    second,returns,state,previous=delivery_case(group_source,'#inserter','#electronic-circuit',85)
+    check(second==221 and returns==2 and not state.retry['#inserter'],'extended retry allows late delivery')
+    check(previous.reason=='首批超时' and previous.seconds==60
+        and previous.to=='#inserter','switch diagnostics record cause and time since enabling')
+end
+do
+    -- 验证保护窗口不能压过用户指令、主控联锁或任务撤销。
+    local d={['#inserter']=100}
+    for _,flag in ipairs({'@signal-S','@signal-R','#inserter','lost','cancel'}) do
+        local g,run=fixture(group_source)
+        run(0,bus(d,0))
+        run(120,bus(d,120))
+        local waiting=bus(d,180)
+        waiting['#electronic-circuit']=0
+        run(180,waiting)
+        local frame=bus(d,1200)
+        frame['#electronic-circuit']=0
+        if flag=='lost' then frame=waiting end
+        if flag=='cancel' then frame=bus({},1200) end
+        local o=run(1200,frame,{[flag]=1})
+        check(not g.var.current and not o['red/#iron-plate'] and o['green/@signal-A']==0,
+            'first delivery interrupted by '..flag)
     end
 end
 
