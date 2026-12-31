@@ -254,11 +254,11 @@ do
         assert(o['red/#electronic-circuit']==2 and o['green/@signal-A']==1,'protect in-flight material')
     end
     o=step(63,stock,targets)
-    check(not o['red/#iron-plate'] and not group.var.current and not group.var.cooldowns['#inserter'],
-        'material loss releases the only order without a stale cooldown')
+    check(o['red/#iron-plate']==1 and group.var.current.key=='#inserter' and not group.var.cooldowns['#inserter'],
+        'material loss holds the only order without cooldown')
     o=step(300,stock,targets)
-    check(not o['red/#electronic-circuit'] and o['green/@signal-A']==0 and group.var.request_crafts==0,
-        'persistent shortage stays idle without reordering')
+    check(o['red/#electronic-circuit']==1 and o['green/@signal-A']==1 and group.var.request_crafts==1,
+        'persistent shortage keeps one request without restarting')
     stock['#inserter']=1
     stock['#electronic-circuit']=90
     o=step(301,stock,targets)
@@ -347,8 +347,8 @@ do
     run(0,bus(d,0))
     run(120,bus(d,120))
     local o=run(62*60,bus(d,62*60))
-    check(not o['red/#iron-plate'] and o['green/@signal-A']==0 and g.var.cooldowns['#inserter'],
-        'no progress releases job even when alternative lacks materials')
+    check(o['red/#iron-plate']==1 and o['green/@signal-A']==1 and not g.var.cooldowns['#inserter'],
+        'incomplete alternative does not release job or trigger cooldown')
     d['#stone']=-1
     run(63*60,bus(d,63*60))
     check(g.var.retry['#inserter']==2 and g.var.current.key=='#rail','late alternative triggers extended retry')
@@ -635,11 +635,11 @@ do
         o=run(t*60,bus(d,t*60))
         if t<78 then assert(o['green/@signal-A']==1,'solo in-flight protection ended early') end
     end
-    check(not g.var.current and not o['red/#iron-plate'] and o['green/@signal-A']==0,
-        'external deliveries cannot prevent the hard shortage limit')
+    check(g.var.current.short_since==18*60 and o['red/#iron-plate']==1 and o['green/@signal-A']==1,
+        'external deliveries do not reset shortage or cancel the sole job')
     d['#electronic-circuit']=-3
     o=run(79*60,bus(d,79*60))
-    check(o['red/#iron-plate']==3 and o['green/@signal-A']==1,'resupply restarts released job immediately')
+    check(o['red/#iron-plate']==3 and o['green/@signal-A']==1,'resupply restores the running job immediately')
 end
 do
     local source=group_source:gsub('REQUEST_BOXES = 1','REQUEST_BOXES = 4',1)
@@ -670,17 +670,18 @@ do
     run(0,bus(d,0))
     run(120,bus(d,120))
     local o=run(62*60,bus(d,62*60))
-    check(not g.var.current and not o['red/#fast-transport-belt'] and o['green/@signal-A']==0,
-        'single oil job with no visible progress releases machine')
+    check(g.var.current and o['red/#fast-transport-belt']==1 and o['green/@signal-A']==1,
+        'single oil job stays enabled after stall')
     o=run(121*60,bus(d,121*60))
-    check(not g.var.current and not o['red/#iron-gear-wheel'],'cooldown prevents immediate reclaim')
+    check(not next(g.var.cooldowns) and o['red/#iron-gear-wheel']==10,'oil group keeps one whole kit')
+    d['#express-transport-belt']=99
     o=run(122*60,bus(d,122*60))
-    check(o['green/@signal-A']==1 and o['red/#fast-transport-belt']>0,'retry after cooldown')
+    check(o['green/@signal-A']==1 and o['red/#fast-transport-belt']>1,'oil progress restores normal buffer')
     d['#iron-gear-wheel']=-9
     d['#rail']=100
     run(123*60,bus(d,123*60))
     run(138*60,bus(d,138*60))
-    check(g.var.current.key=='#rail','retry backoff cannot mask gear shortage')
+    check(g.var.current.key=='#rail','oil group yields on a subsequent gear shortage')
 end
 do
     local g,run=fixture(group_source)
@@ -694,6 +695,44 @@ do
     check(o['green/@signal-A']==1 and g.var.current.key=='#slow-item','allow a full 96 second slow cycle')
     run(99*60,bus(d,99*60))
     check(g.var.current.key=='#rail','slow protection expires on a sustained outage')
+end
+
+-- 等待很久后才出现的新需求应在可执行的第一轮接替，无需重新等待宽限。
+do
+    local g,run=fixture(group_source)
+    local d={['#inserter']=100}
+    run(0,bus(d,0))
+    run(120,bus(d,120))
+    d['#electronic-circuit']=0
+    run(180,bus(d,180))
+    local o=run(3600*60,bus(d,3600*60))
+    check(g.var.current.started==120 and o['red/#electronic-circuit']==1 and o['green/@signal-A']==1,
+        'one hour wait retains the existing order')
+    d['#rail']=40
+    d['#locked-item']=5
+    o=run(3601*60,bus(d,3601*60),{['#rail']=1})
+    check(g.var.current.key=='#inserter' and not next(g.var.cooldowns),'blacklisted and locked items cannot displace waiter')
+    d['#stone']=0
+    run(3602*60,bus(d,3602*60),{})
+    check(g.var.current.key=='#inserter','alternative must be stocked')
+    d['#stone']=-50
+    o=run(3603*60,bus(d,3603*60))
+    check(g.var.current.key=='#rail' and not o['red/#iron-plate'] and o['green/@signal-A']==0,
+        'newly feasible order wins immediately')
+    o=run(3605*60,bus(d,3605*60))
+    check(o['green/~rail']==1 and o['red/#stone']==20,'replacement starts after drain with own buffer')
+end
+do
+    local g,run=fixture(group_source)
+    local d={['#inserter']=100}
+    run(0,bus(d,0))
+    run(120,bus(d,120))
+    d['#electronic-circuit']=0
+    run(180,bus(d,180))
+    run(300*60,bus(d,300*60))
+    local o=run(301*60,bus({},301*60))
+    check(not g.var.current and not o['red/#electronic-circuit'] and o['green/@signal-A']==0,
+        'waiting ends immediately when demand is removed')
 end
 
 -- 同一主控、30 组共享广播。只模拟信号，库存序列独立注入，不假设机器人已经送达。
