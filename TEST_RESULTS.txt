@@ -1,44 +1,53 @@
-Moon Logic V3.2.0 / 2026-12-31
+Moon Logic V3.3.0 / 2027-01-01
 python3 run_tests.py (Lua 5.4 shared library, offline)
 
 Delivery model: inserter queue 0s, flight 85s, finished 90s, 0 returns, 0 recipe changes
 Delivery model: inserter queue 245s, flight 210s, finished 460s, 0 returns, 0 recipe changes
 Delivery model: express-transport-belt queue 0s, flight 215s, finished 220s, 0 returns, 0 recipe changes
 Healthy model: 10 machines, 178 productive polls, 40.0 device samples, all requests at 25 crafts per box
-Wired fault model: 14400 polls, 13731 enabled, 135 forced stops
-Shared bus: 30 groups x 1 boxes x 3600 polls, 0 priming polls, 79113 enabled polls
-Shared bus: 30 groups x 10 boxes x 3600 polls, 4936 priming polls, 40078 enabled polls
-PASS: 268 V3 offline Lua integration assertions
+Wired fault model: 14400 polls, 12638 enabled, 135 forced stops
+Shared bus: 30 groups x 1 boxes x 3600 polls, 0 priming polls, 79269 enabled polls
+Shared bus: 30 groups x 10 boxes x 3600 polls, 4808 priming polls, 40046 enabled polls
+PASS: 325 V3 offline Lua integration assertions
 
-The checks above include 216,000 shared-bus group polls and 14,400 separate
-wired group polls with mock entities and periodically injected faults. A poll
-is one invocation of one child. Counts of enabled polls are not item output.
-The timed delivery model injects assignment, travel, unloading and a completion
-counter change. Removing a needed request before arrival would return the load.
-The 245 s + 210 s case has separate queue and travel timers. A new assignment
-does not indefinitely renew the travel timer. The 85 s signals-only model
-finishes its first delivery at 87 s without cancellation (V3.1.1 needed two
-returns and a retry until 221 s under the same pickup/return schedule).
+The test runner executes the production scripts with simulated signal and
+equipment inputs. The two shared bus runs cover 216,000 signal-only group
+polls. Another 14,400 polls use mock wired equipment, including generated
+arrivals. Enabled polls measure commands, not production throughput.
 
-Cases include partial and split deliveries, non-normal quality, stalled and
-flickering assignments, late unloading, stock loss, another group producing,
-incomplete replacement orders, slow or oscillating progress, counted products
-after reload or machine replacement, full output, no power, no robots, missing
-fluid, cooldown, cancellation, blacklist, lost heartbeat, disconnected or
-oversized device graphs, missing item signals, and a signals-only fallback.
-Both group scripts share the same program body. No master change.
+V3.3 policy tests
+- 1,200 consecutive seconds with no free robots and two active demands.
+  Both group scripts keep the same request, A=0, no new recipe. A split kit
+  and an assigned delivery do not count as a delivered kit. One complete
+  chest releases the recipe. Another 4,100 seconds without a local completion
+  do not unlock any rotation. A completed cycle while robots are busy also
+  holds. Once capacity is available, a completed cycle can hand off.
+- Independent supply checks at selection and dispatch. Tests include stale
+  public stock, quantity caps, buffer permissions, split networks, outward
+  pickups, missing or restored visible oil and loss of material during staging.
+- Competing groups run in both orders. When two groups share enough stock for
+  just one order, only one issues requests. A separate network is independent.
+  Holds expire on loss of a peer or clear on stop. Inbound and held items are
+  subtracted from pending quantities. These records cannot lock game inventory.
+- Safety interlocks still override staging and an unconfirmed first craft.
+  The tests also cover reload, loss of telemetry, revoked recipes, another
+  group delivering, output blockage, oscillating progress and late dispatch.
+- Both child scripts have the same scheduler. No changes to master.lua.
 
-Additional one-off offline comparisons on this revision, outside the test runner
-- Compared all red and green output keys to commit 6bd58e4 for 3,600 one-second
-  polls. Ten boxes and ten machines. Both deficits decline by one per second,
-  all solid stocks ample. Identical commands on every poll, 3,560 enabled polls,
-  19 recipe changes and 89,000 summed requested rounds per box for each version.
-  New version performed 868 device samples. This is a comparison of controller
-  outputs under a prescribed trace, not measured production or game performance.
-- Moon Logic 2 0.1.12 input functions from chilla55/Moon-Logic-2 commit
-  b4a42c81cc4f542ef19ff12e0d1b2a503fa1209a with a mock circuit containing
-  hero-turret-1-for-gun-turret with only its recipe registered. The valid
-  inserter order survived the collision. Moon input source reproduction passed.
+Additional one-off offline comparisons to V3.2.0 (e801669d5c48)
+- Two demands, four empty requesters and all robots busy for 20 minutes.
+  V3.2.0 enabled four empty runs, changed recipes three times and cancelled
+  three loads. V3.3.0 enabled no empty runs, changed no recipes and cancelled
+  no loads. First complete kit in a single chest enabled production at t=1202.
+- With a kit already present before every activation, ten requesters and ten
+  machines, 3,600 one-second polls with ample supplies and declining deficits:
+  all red and green commands matched. Both versions enabled 3,560 polls,
+  changed recipes 19 times and requested a summed 89,000 rounds per box.
+  V3.3.0 sampled devices 867 times. This comparison does not assume equal
+  start times when a real delivery is still outstanding.
+- Mock circuit with the Moon Logic 2 0.1.12 input functions from commit
+  b4a42c81cc4f542ef19ff12e0d1b2a503fa1209a of chilla55/Moon-Logic-2:
+  the valid inserter order survived the hero-turret item/recipe collision.
 
-No real Factorio save was run. The mock does not verify live LuaObject behavior,
-wire topology, circuit latency, robot pathfinding, fluid supply or UPS.
+No real Factorio save or live LuaObjects were available. Device API behavior,
+actual robot trips, pipe flow, inserter routing and UPS remain unverified.

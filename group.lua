@@ -1,4 +1,4 @@
--- V3.2.0：黑名单组执行器。整段粘贴到每组 Moon，不加 /c。
+-- V3.3.0：黑名单组执行器。整段粘贴到每组 Moon，不加 /c。
 -- 输入红：V3主Moon缺口和原料广播；输入绿：本组黑名单常量（物品非零=禁止）。
 -- 输出绿：配方+A启停；输出红：各请求箱的原料请求。没有回传线路。
 
@@ -16,16 +16,14 @@ local C = {
     MASTER_TIMEOUT_SECONDS = 10,      -- 主心跳不变超过此时间，停机
 
     DRAIN_SECONDS = 2,                -- 换配方先停料、清请求的等待时间
-    MIN_RUN_SECONDS = 10,             -- 首批观察和时间片的下限；补够、拉黑或停机立即停止
-    STARTUP_GRACE_SECONDS = 30,       -- 首次搬料宽限，另加无进展窗口，防止在途撤单
-    SHORTAGE_GRACE_SECONDS = 15,      -- 已有进展后的断料宽限；首批仍受搬料和制作时间保护
-    STALL_SECONDS = 30,               -- 无进展基础窗口，增大可容忍更慢的到货
-    SLOW_RECIPE_FACTOR = 3,           -- 慢配方至少等待若干倍单次制作时间
-    COOLDOWN_SECONDS = 60,            -- 首批超时或齐料停滞，实际换单后旧任务冷却时间
-    MAX_RUN_SECONDS = 180,           -- 有其他可做任务才轮换；0 关闭，慢配方保护优先
-    MAX_RETRY_FACTOR = 4,           -- 首批无进展且让位后，下次宽限翻倍到此上限
-    PICKUP_SECONDS = 120,           -- 读不到配送时，库存降幅与首批请求相符才延长等待
-    DELIVERY_SECONDS = 300,         -- 已派送、等待运力或连续空换时的较长保护窗口，单位游戏秒
+    MIN_RUN_SECONDS = 10,             -- 正常完工轮换的最短运行时间
+    STARTUP_GRACE_SECONDS = 30,       -- 设备和运力恢复后的观察期，不会解锁首件
+    SHORTAGE_GRACE_SECONDS = 15,      -- 备料断供或已出货后缺料的确认时间
+    STALL_SECONDS = 30,               -- 长期停滞后缩小缓存，不作为换单理由
+    SLOW_RECIPE_FACTOR = 3,           -- 慢配方保留足够的正常制作时间
+    COOLDOWN_SECONDS = 60,            -- 确认备料断供或缺液并让位后，短暂避开该目标
+    MAX_RUN_SECONDS = 180,            -- 达到时间片后只在实际完工、运力可用时轮换，0 关闭
+    PEER_LIMIT = 128,                 -- 核对同物流网首批请求时最多查看的 Moon 记录数
     ACTIVE_SAMPLE_SECONDS = 5,     -- 正常连续出货时降低设备读取频率，停机和需求仍每轮检查
     WIRE_LIMIT = 128,               -- 每种颜色检查的连接点上限，超限后忽略该线的设备反馈
     SPREAD_GROUPS = true,           -- 轮询首次按 Moon 的 uid 分散起点
@@ -36,7 +34,7 @@ local C = {
     NORMAL_ROUNDS = 3,               -- 每箱不足此轮数时，优先让给储备更足的目标
     PLENTY_ROUNDS = 10,              -- 每箱达到此轮数时优先级最高，同档沿用轮询或最大缺口
     MAX_SUPPLY_SKIPS = 3,            -- 齐料候选被跳过这么多次后优先处理，防止小批量长期等候
-    PRIME_SECONDS = 5,               -- 低储备开工前先每箱请求一套，A=0 暂停进料。设 0 关闭
+    PRIME_SECONDS = 5,               -- 仅无箱反馈且多箱低储备时定时预备。可读箱时以齐套为准
     REQUEST_MODE = "seconds",        -- seconds按产能备料；crafts按固定制作次数
     BUFFER_SECONDS = 10,              -- seconds模式：每台预存约几秒的原料
     FIXED_CRAFTS = 20,                -- crafts模式：每个请求箱备多少次制作
@@ -57,7 +55,7 @@ local C = {
     CACHE_SECONDS = 60,               -- 配方缓存寿命；修改配置后也可用R立即刷新
     MAX_CHECKED_TARGETS = 200,        -- 超过此数量停机，避免异常大任务表
     MAX_NEW_LOOKUPS_PER_POLL = 4,     -- 每次最多新查几种配方，分散开销
-    STATE_VERSION = 320,             -- 改状态结构时增加
+    STATE_VERSION = 330,             -- 改状态结构时增加
 }
 -- ==================== 以下为程序 ====================
 -- 先设 delay，保证所有提前返回的分支都按同一节奏检查恢复条件。
@@ -66,7 +64,7 @@ local tick=game.tick
 local reset=red["@signal-R"]>0 or green[C.LOCAL_RESET_SIGNAL]>0
 -- Moon 保存代码后仍可能保留 var。跨版本、改组名或 R 复位都要丢弃旧任务和原料表。
 if reset or var.schema~=C.STATE_VERSION or var.group_name~=C.GROUP_NAME then
-    var={schema=C.STATE_VERSION,group_name=C.GROUP_NAME,cache={},cooldowns={},retry={},
+    var={schema=C.STATE_VERSION,group_name=C.GROUP_NAME,cache={},cooldowns={},
          output_recipe="",cursor="",heartbeat=-1,heartbeat_tick=tick,issues={}}
 end
 
@@ -97,7 +95,6 @@ elseif count<0 or count>C.MAX_CHECKED_TARGETS then stop_reason="目标数量异�
 elseif count==0 then
     -- 全厂无需求，丢弃旧冷却和诊断，避免下一批同名订单继承上次缺料惩罚。
     var.cooldowns={}
-    var.retry={}
     var.issues={}
     var.cache={}
     stop_reason="暂无缺口"
@@ -110,12 +107,12 @@ if var.output_recipe~="" and force and not force.recipes[var.output_recipe] then
 end
 local result={["green/@signal-A"]=0}
 var.request_crafts=0
+var.moon_supply_v33=nil
 if stop_reason then
     var.current=nil
     var.next_read=nil
     var.samples=nil
     var.feedback=nil
-    var.empty_starts=0
     var.status=stop_reason
     if var.output_recipe~="" then result["green/~"..var.output_recipe]=1 end
     out=result
@@ -150,30 +147,6 @@ if job and registry then
             if i==1 then job=nil break end
             job.resume=nil
         end
-    end
-end
--- 旧配方仍在排空时，新单可能刚被别组补足、拉黑或抢走原料。恢复仍合法的旧单，
--- 避免已经撤销新单却还让旧单冷却。只保存上一单，开始发新请求后立即丢弃。
-if job and job.phase=="drain" and job.resume then
-    local old=job.resume
-    local flag=green[job.key]
-    local r=force.recipes[job.data.name]
-    local valid=red[job.key]>0 and not (flag>0 or (C.BLACKLIST_NONZERO and flag<0)) and r and r.enabled
-    local boxes=var.feedback and var.feedback.boxes or 0
-    if boxes==0 then boxes=math.max(1,math.floor(C.REQUEST_BOXES)) end
-    for ingredient,amount in pairs(job.data.solids) do
-        if -red[ingredient]<amount*boxes then valid=false end
-    end
-    if not valid and var.output_recipe==old.data.name then
-        var.cooldowns[old.key]=nil
-        var.retry[old.key]=job.old_retry
-        var.empty_starts=job.old_empty
-        var.last_switch=job.old_switch
-        var.cursor=old.key
-        old.last_block=tick
-        old.assigned_at=nil
-        old.last_delivery=nil
-        job=old
     end
 end
 local defs=_api.defines
@@ -260,18 +233,41 @@ fb.machines=#units
 -- 保存的快照只有编号、配方名和数值。更换机器、配方变化或计数回绕时重新建基线。
 -- 公共产量可能来自别的组。只认本组同配方的完工增量，制作进度增加只表示仍在做。
 local samples={}
+-- 只在现有配方已经开放相应流体输入时检查本机存量。纯固体配方可能收起流体口，
+-- 此时读到零不能证明管道断供，不能把润滑油配方永久禁掉。
+local fluid_levels={}
+local inspect_fluid=next(C.FLUID_INPUTS) and (not job or job.phase~="run" or red[job.key]<=0 or green[job.key]~=0)
 local status=defs and defs.entity_status
 for _,e in ipairs(units) do
     local ok,r,q=pcall(e.get_recipe)
     if ok then
         local id=e.unit_number
         local name=r and r.name or ""
+        if inspect_fluid and r then
+            local seen={}
+            for _,v in ipairs(r.ingredients) do
+                if v.type=="fluid" and C.FLUID_INPUTS[v.name] and not seen[v.name] then
+                    seen[v.name]=true
+                    local read,amount=pcall(e.get_fluid_count,v.name)
+                    if read and type(amount)=="number" then
+                        local level=fluid_levels[v.name] or {n=0,peak=0}
+                        level.n=level.n+1
+                        level.peak=math.max(level.peak,amount)
+                        fluid_levels[v.name]=level
+                    end
+                end
+            end
+        end
         local old=var.samples and var.samples[id]
         local done,progress=e.products_finished or 0,e.crafting_progress or 0
-        samples[id]={name=name,done=done,progress=progress}
+        samples[id]={name=name,done=done,progress=progress,tick=tick}
         if job and job.phase=="run" and name==job.data.name and (not q or q.name=="normal") then
             fb.matched=fb.matched+1
-            if old and old.name==name then
+            -- 新配方可能在第一次采样前就完成。必须由同一台机器的开机基线证明，
+            -- 旧配方的进度不能冒充新进度，替换机器或计数回绕时重建基线。
+            if old and old.tick==job.started and (old.name=="" or old.name==name) and done>old.done then
+                fb.finished=true
+            elseif old and old.name==name then
                 if done>old.done then
                     fb.finished=true
                 elseif done==old.done then
@@ -298,29 +294,66 @@ if sample then var.samples=samples end
 if fb.finished and fb.blocked==0 and fb.dry==0 and not fb.partial then
     var.next_read=tick+math.max(1,C.ACTIVE_SAMPLE_SECONDS)*60
 end
--- 只核对当前订单的普通品质固体。甲箱的铁板和乙箱的齿轮不能拼成同一台机器的一套。
--- 已指派给本箱的在途物品仅用于保护等待，不把它当作已经交货，也不再广播为可用库存。
-if job and #inputs>0 and next(job.data.solids) and not fb.finished and defs and defs.inventory and defs.inventory.chest then
-    -- 若另一种关键料根本没货，单独一趟无关紧要的配送不能锁住整组五分钟。
-    -- 箱内加在途必须覆盖所有断供项，其他项至少还可从公共库存领取。
-    local short={}
+-- 只在本轮保留物流网引用。按实际网络分别核料，甲网的库存不能配给乙网。
+-- 只有允许从缓冲箱取货的那部分请求箱可以使用缓冲库存。机器人数量不参与库存计算。
+local pools={}
+local per_box_limit={}
+local sensor=defs and defs.inventory and defs.inventory.chest
+local point_id=defs and defs.logistic_member_index and defs.logistic_member_index.logistic_container
+local check_items=job and next(job.data.solids) and not fb.finished
+local inspected=job
+local need_supply=not job or job.phase=="drain" or red[job.key]<=0 or green[job.key]~=0
+local short={}
+if job and sample then
     for key,amount in pairs(job.data.solids) do
         if -red[key]<amount*#inputs then short[key]=true end
     end
-    local point_id=defs.logistic_member_index and defs.logistic_member_index.logistic_container
+end
+-- 对正常出货的机器，仅在准备轮换时再查运力。其他时候只更新计数。
+local due=job and C.MAX_RUN_SECONDS>0 and tick-job.started>=C.MAX_RUN_SECONDS*60
+need_supply=need_supply or (job and (job.lost_since or (job.produced and (due or next(short) or fb.dry>0))))
+if sample and (not fb.finished or due or need_supply or next(short)) then
     for _,box in ipairs(inputs) do
-        local ok,inv=pcall(box.get_inventory,defs.inventory.chest)
-        if ok and inv and inv.valid then
-            local shipping={}
-            if point_id then
-                local readable,point=pcall(box.get_logistic_point,point_id)
-                if readable and point and point.valid then
-                    fb.routes=fb.routes+1
-                    local network=point.logistic_network
-                    if not network or not network.valid or network.all_logistic_robots==0 then
+        local point,pool
+        if point_id then
+            local ok,value=pcall(box.get_logistic_point,point_id)
+            if ok and value and value.valid then
+                point=value
+                fb.routes=fb.routes+1
+                local net=point.logistic_network
+                if not net or not net.valid then
+                    fb.offline=fb.offline+1
+                    fb.disconnected=true
+                else
+                    if net.all_logistic_robots==0 then
                         fb.offline=fb.offline+1
-                    elseif network.available_logistic_robots==0 then
+                    elseif net.available_logistic_robots==0 then
                         fb.busy=fb.busy+1
+                    end
+                    if net.network_id then
+                        local id=net.network_id
+                        pool=pools[id]
+                        if not pool then
+                            pool={net=net,count=0,plain=0,claimed={},pending={},supply={}}
+                            pools[id]=pool
+                        end
+                        pool.count=pool.count+1
+                        if not box.request_from_buffers then pool.plain=pool.plain+1 end
+                    end
+                end
+            end
+        end
+        if check_items and sensor then
+            local ok,inv=pcall(box.get_inventory,sensor)
+            if ok and inv and inv.valid then
+                -- 每个请求箱单独验一整套普通品质原料。已在途只保护请求，不算到货。
+                local shipping,outgoing={},{}
+                if point then
+                    -- 箱内已经被指派取走的旧料随时可能消失，不能算入本次开机所需的一套。
+                    for _,v in ipairs(point.targeted_items_pickup or {}) do
+                        if v.quality=="normal" and job.data.solids["#"..v.name] then
+                            outgoing[v.name]=(outgoing[v.name] or 0)+v.count
+                        end
                     end
                     for _,v in ipairs(point.targeted_items_deliver or {}) do
                         if v.quality=="normal" and job.data.solids["#"..v.name] then
@@ -328,220 +361,254 @@ if job and #inputs>0 and next(job.data.solids) and not fb.finished and defs and 
                         end
                     end
                 end
-            end
-            local ready,covered,possible,fill,inbound=true,true,true,0,0
-            for ingredient,amount in pairs(job.data.solids) do
-                local name=string.sub(ingredient,2)
-                local read,held=pcall(inv.get_item_count,{name=name,quality="normal"})
-                if not read then ok=false break end
-                local flying=shipping[name] or 0
-                if held<amount then
-                    ready=false
-                    inbound=inbound+math.min(amount-held,flying)
+                local ready,covered,possible,fill,inbound=true,true,true,0,0
+                for key,amount in pairs(job.data.solids) do
+                    local name=string.sub(key,2)
+                    local read,held=pcall(inv.get_item_count,{name=name,quality="normal"})
+                    if not read then ok=false break end
+                    held=math.max(0,held-(outgoing[name] or 0))
+                    local flying=shipping[name] or 0
+                    if held<amount then
+                        ready=false
+                        inbound=inbound+math.min(amount-held,flying)
+                    end
+                    if held+flying<amount then
+                        covered=false
+                        -- 已经发出请求后，只要还有一个箱子能补齐，就不因整组余量下降而放弃。
+                        -- 备料期间也可能被别组抢空。按物流网缓存这一轮的实时可用量。
+                        local free=math.max(0,-red[key])
+                        if job.phase=="stage" and pool and free>0 then
+                            if pool.supply[key]==nil then
+                                local read,n=pcall(pool.net.get_supply_counts,{name=name,quality="normal"})
+                                if read and n then
+                                    local base=(n.storage or 0)+(n["active-provider"] or 0)+(n["passive-provider"] or 0)
+                                    pool.supply[key]={base=base,buffer=n.buffer or 0}
+                                else pool.supply[key]=false end
+                            end
+                            local stock=pool.supply[key]
+                            if stock then
+                                free=math.min(free,stock.base+(box.request_from_buffers and stock.buffer or 0))
+                            end
+                        end
+                        if held+flying+free<amount then
+                            possible=false
+                            fb.supply_gap=key
+                        end
+                    end
+                    if pool and job.requested then
+                        -- 只对尚未拿到、也尚未派送的量保留名额，防止同一趟货扣两遍。
+                        pool.pending[key]=(pool.pending[key] or 0)+math.max(0,amount*job.requested-held-flying)
+                    end
+                    fill=fill+math.min(held,amount)
                 end
-                if held+flying<amount then
-                    covered=false
-                    if short[ingredient] then possible=false end
+                if ok then
+                    fb.readers=fb.readers+1
+                    if ready then fb.ready=fb.ready+1 end
+                    if covered and not ready then fb.covered=fb.covered+1 end
+                    fb.inbound=fb.inbound+inbound
+                    if possible then
+                        fb.can_bundle=true
+                        if inbound>0 then fb.useful=true end
+                    end
+                    fb.fill=fb.fill+fill
                 end
-                fill=fill+math.min(held,amount)
-            end
-            if ok then
-                fb.readers=fb.readers+1
-                if ready then fb.ready=fb.ready+1 end
-                if covered and not ready then fb.covered=fb.covered+1 end
-                fb.inbound=fb.inbound+inbound
-                if possible and inbound>0 then fb.useful=true end
-                fb.fill=fb.fill+fill
             end
         end
     end
 end
--- 优先采用完整读出的箱数。设备不可识别时，沿用原脚本顶部的箱数和信号判断。
 local boxes=fb.boxes>0 and fb.boxes or math.max(1,math.floor(C.REQUEST_BOXES))
-local blind=fb.routes==0 or fb.routes<fb.boxes or fb.readers<fb.boxes
+local busy=fb.boxes>0 and fb.offline+fb.busy==fb.boxes
+local blind=fb.routes<boxes or fb.readers<boxes
+-- 新单发出前会再次核对。物流机器人尚未接单时，公共库存可能还没扣掉另一组的请求。
+-- 只读同版本子组在自己 var 里留下的短期记录，只匹配同一物流网。停机或失联后自动过期。
+-- 稳定生产时跳过核对。限制遍历数量，避免大型存档里每轮扫描全部 Moon。
+if need_supply and next(pools) and nodes then
+    local checked=0
+    for id,node in pairs(nodes) do
+        checked=checked+1
+        if checked>C.PEER_LIMIT then fb.peer_limit=true break end
+        local peer=id~=uid and node.vars and node.vars.var
+        local ticket=type(peer)=="table" and peer.schema==C.STATE_VERSION and peer.moon_supply_v33
+        if type(ticket)=="table" and type(ticket.expires)=="number" and ticket.expires>=tick and type(ticket.nets)=="table" then
+            for network,items in pairs(ticket.nets) do
+                local pool=pools[network]
+                if pool and type(items)=="table" then
+                    for key,n in pairs(items) do
+                        if type(n)=="number" and n>0 then pool.claimed[key]=(pool.claimed[key] or 0)+n end
+                    end
+                end
+            end
+        end
+    end
+end
 local normal=math.max(1,math.floor(C.NORMAL_ROUNDS))
 local plenty=math.max(normal,math.floor(C.PLENTY_ROUNDS))
 local coverage=plenty
-local dry_inputs
-local can_yield=false
-local stalled=false
-local progressed=false
-local available
+local can_yield,stalled,progressed=false,false,false
+local dry_inputs,available
 local waiting_first=false
+
+-- 发货前复查真实可用库存。即使两组在同一帧看到相同广播，后发的组也要扣掉前组的名额。
+if job and job.phase=="drain" then
+    local flag=green[job.key]
+    local r=force.recipes[job.data.name]
+    local valid=red[job.key]>0 and not (flag>0 or (C.BLACKLIST_NONZERO and flag<0)) and r and r.enabled
+    for ingredient,amount in pairs(job.data.solids) do
+        -- 排空复核按网缓存，领取前检查真实供给，发出后仍须验实物。
+        if per_box_limit[ingredient]==nil then
+            local cap=fb.disconnected and 0 or math.huge
+            for _,pool in pairs(pools) do
+                local ok,n=pcall(pool.net.get_supply_counts,{name=string.sub(ingredient,2),quality="normal"})
+                local claimed=pool.claimed[ingredient] or 0
+                if ok and n then
+                    local common=(n.storage or 0)+(n["active-provider"] or 0)+(n["passive-provider"] or 0)
+                    cap=math.min(cap,math.floor((common+(n.buffer or 0)-claimed)/pool.count))
+                    if pool.plain>0 then
+                        cap=math.min(cap,math.floor((common-claimed)/pool.plain))
+                    end
+                elseif claimed>0 then
+                    cap=math.min(cap,math.floor((-red[ingredient]-claimed)/boxes))
+                end
+            end
+            per_box_limit[ingredient]=math.max(0,cap)
+        end
+        if -red[ingredient]<amount*boxes or per_box_limit[ingredient]<amount then
+            valid=false
+            var.issues[job.key]="发单复核缺料 "..ingredient
+        end
+    end
+    for fluid,amount in pairs(job.data.fluids) do
+        local level=fluid_levels[fluid]
+        if level and level.n==fb.machines and level.peak<amount then
+            valid=false
+            var.issues[job.key]="发单复核缺流体 ="..fluid
+        end
+    end
+    -- 排空期间新单失效可以回到仍合法的旧配方，新单没有发料、也没有改机器配方。
+    if not valid then
+        local old=job.resume
+        if old and var.output_recipe==old.data.name then
+            var.cooldowns[old.key]=nil
+            var.last_switch=job.old_switch
+            var.cursor=old.key
+            old.last_block=tick
+            job=old
+        else
+            job=nil
+        end
+    end
+end
+
 if job then
     local deficit=red[job.key]
     local flag=green[job.key]
     local blocked=flag>0 or (C.BLACKLIST_NONZERO and flag<0)
     local recipe=force.recipes[job.data.name]
-    -- 信号可能从正缺口直接变为负库存。完成、撤单、拉黑或科技失效都立即停止。
+    -- 补足、撤单、拉黑和失效优先于等待，不能让旧订单无限占用物流。
     if deficit<=0 or blocked or not recipe or not recipe.enabled then
-        if deficit<=0 then var.retry[job.key]=nil end
         job=nil
     else
-        -- 同线每箱收到相同请求。需求按箱向上取整，库存按整组向下取整，分别计算。
-        -- 正信号表示原料自己正在补库；零或余量不足也可能是机器人刚取走了在途货。
         available=math.ceil(deficit/job.data.yield/boxes)
-        local protected=false
-        local missing
-        for ingredient,amount in pairs(job.data.solids) do
-            local signal=red[ingredient]
-            -- 箱子不可读时，比较第一次发单前的余量与本次降幅。够解释为本组取货
-            -- 才延长一次，整网库存突然大幅丢失不能当作送货。上限固定，不靠抖动续期。
-            local pickup=job.pickup
-            if pickup and blind and not job.produced and not job.picked
-               and tick-pickup.tick<=C.STARTUP_GRACE_SECONDS*60 and signal<=0 and -signal<amount*boxes then
-                local delta=pickup.stock[ingredient]+signal
-                if delta>0 and delta<=pickup.crafts*amount*pickup.boxes then job.picked=true end
+        local protected,missing=false,nil
+        for key,amount in pairs(job.data.solids) do
+            local signal=red[key]
+            local per_box=math.floor(math.max(0,-signal)/(amount*boxes))
+            if job.phase=="drain" then
+                per_box=math.min(per_box,math.floor(per_box_limit[key]/amount))
             end
-            if signal>0 then
-                protected=true
-                missing=ingredient
-                available=0
-                break
-            end
-            local per_box=math.floor(-signal/(amount*boxes))
+            if signal>0 then protected=true end
+            if per_box==0 and (not missing or signal>0) then missing=key end
             coverage=math.min(coverage,per_box)
-            if per_box==0 then missing=ingredient end
             available=math.min(available,per_box)
         end
-        -- 下单前仍要尊重上游补库。下单后先保住整套首件，不能因别人交货、
-        -- 在途料从公共库存消失或原料临时变成正缺口就撤单。上游也须实际可做才接替。
-        if job.phase=="drain" or job.phase=="prime" then
-            if job.phase=="drain" and available==0 then
-                job=nil
-            elseif tick>=job.ready_at then
-                -- 低储备多箱还没拼出一套、且确有配送时，短暂延长停臂。分散到货不能无限停臂。
-                local assembling=job.phase=="prime" and fb.ready==0 and fb.useful
-                    and tick<job.ready_at+C.STARTUP_GRACE_SECONDS*60
-                if not assembling then
-                    job.phase="run"
-                    job.resume=nil
-                    job.old_switch=nil
-                    if missing then
-                        waiting_first=true
-                        job.missing=missing
-                        job.short_since=tick
-                        var.issues[job.key]="缺料 "..missing
-                    end
-                    job.started=tick
-                    job.last_progress=tick
-                    job.best_deficit=deficit
-                end
-            end
+        job.missing=missing
+        if missing then
+            job.short_since=job.short_since or tick
+            var.issues[job.key]="缺料 "..missing
         else
-            job.missing=missing
-            if missing then
-                job.short_since=job.short_since or tick
-                var.issues[job.key]="缺料 "..missing
+            job.short_since=nil
+            var.issues[job.key]=nil
+        end
+
+        if job.phase=="drain" and tick>=job.ready_at then
+            job.phase="start"
+            job.resume=nil
+            job.old_switch=nil
+        end
+        if job.phase=="stage" then
+            local dry
+            for fluid,amount in pairs(job.data.fluids) do
+                local level=fluid_levels[fluid]
+                if level and level.n==fb.machines and level.peak<amount then dry=fluid end
+            end
+            -- 红线已经请求原料，绿线仍锁住旧配方和进料臂。分散在多个箱子的部分原料
+            -- 不可拼单，在途也不等于到货。进入实物核验后，偶尔读不到箱子也不能提前开机。
+            if fb.ready>0 and not dry then
+                job.phase="start"
             else
-                job.short_since=nil
-                var.issues[job.key]=nil
+                if dry then fb.hold="等待流体 ="..dry
+                elseif busy then fb.hold="等待机器人有空"
+                elseif fb.inbound>0 then fb.hold="等在途原料落箱"
+                elseif blind then fb.hold="等待请求箱反馈"
+                elseif missing or fb.supply_gap then fb.hold="备料中断 "..(missing or fb.supply_gap)
+                else fb.hold="等单箱齐套" end
+                -- 只有持续断供、没有能补齐的配送且运力可用，才考虑在备料阶段放弃。
+                -- 这时机器始终没有切到候选配方。运力恢复或配送闪断都重新观察。
+                local shortage=not blind and not busy and (dry or ((missing or fb.supply_gap) and not fb.can_bundle))
+                if shortage then job.lost_since=job.lost_since or tick else job.lost_since=nil end
+                stalled=job.lost_since and tick-job.lost_since>=C.SHORTAGE_GRACE_SECONDS*60 or false
+                can_yield=stalled
             end
-            -- 一旦见过本组机器，本单就不再以公共缺口推断首件，防止一次漏读误放行。
-            -- 没有机器反馈时只把缺口新低当作估计，也不允许它跳过最初的搬料窗口。
-            if fb.machines>0 then job.observed=true end
-            progressed=fb.finished or (not job.observed and deficit<job.best_deficit)
-            job.best_deficit=math.min(deficit,job.best_deficit)
+        elseif job.phase=="prime" and (fb.ready>0 or tick>=job.ready_at) then
+            -- 只有最初就无法读取箱子时才会使用定时预备。中途恢复读数就采用实物核验。
+            job.phase="start"
+        elseif job.phase=="run" then
+            -- 公共缺口下降可能是别组交货。仅本组同一台机器、同一配方的完工计数增加
+            -- 才能解除首件锁。时间片、估计产能、进度条和缺料都不能单独解除。
+            -- 公共库存仅用于避免无传感器时把正常缓存缩成一套，绝不据此放开轮换。
+            if fb.machines==0 and deficit<(job.best_deficit or deficit) then job.estimate=tick end
+            job.best_deficit=math.min(job.best_deficit or deficit,deficit)
+            progressed=fb.finished
             if progressed then
-                job.delivery_wait=math.min(C.STALL_SECONDS*math.max(1,C.MAX_RETRY_FACTOR),
-                    (tick-job.last_progress)/60*1.5)
+                job.produced=true
                 job.last_progress=tick
-                job.has_progress=true
-                var.retry[job.key]=nil
-                if fb.finished then
-                    job.produced=true
-                    job.max_fill=0
-                    job.had_ready=nil
-                    job.pickup=nil
-                    job.last_finish=tick
-                    job.assigned_at=nil
-                    job.last_delivery=nil
-                    job.last_block=nil
-                    var.empty_starts=0
-                end
-            end
-            -- 只为真实新增的到箱原料留出交接时间。取空再放回相同数量不续期。
-            if fb.fill>(job.max_fill or 0) or (fb.ready>0 and not job.had_ready) then
-                if fb.ready>0 then job.had_ready=true end
-                job.max_fill=math.max(fb.fill,job.max_fill or 0)
-                job.last_fill=tick
+                job.last_motion=nil
+                job.last_block=nil
             end
             if fb.moving then job.last_motion=tick end
             local cycle=job.data.energy/speed
             local grace=math.max(C.SHORTAGE_GRACE_SECONDS,cycle)
-            local base_wait=math.max(C.STALL_SECONDS,cycle*C.SLOW_RECIPE_FACTOR,cycle)
-            local observation=math.max(base_wait,job.delivery_wait or 0)
-            local startup=C.STARTUP_GRACE_SECONDS*(var.retry[job.key] or 1)
             local elapsed=tick-job.started
-            local first_window=math.max(C.MIN_RUN_SECONDS,startup+base_wait)
-            -- 连续两次没有等到本组首件，整组放慢重选。即使广播有几百个不同目标，
-            -- 第三张新单也能获得完整长窗口，不能靠不断换新品绕过单品重试保护。
-            if (var.empty_starts or 0)>=2 and not job.produced then
-                first_window=math.max(first_window,C.DELIVERY_SECONDS)
-            end
-            local initial=not job.produced and elapsed<first_window*60
-            local since=tick-math.max(job.last_progress,job.last_motion or 0)
-            stalled=not initial and elapsed>=(startup+observation)*60 and since>=observation*60
-            local timeslice=C.MAX_RUN_SECONDS>0 and elapsed>=math.max(C.MIN_RUN_SECONDS,
-                C.MAX_RUN_SECONDS,startup+observation)*60
             local dry=fb.machines>0 and fb.dry==fb.machines
             local jam=fb.machines>0 and fb.blocked==fb.machines
-            -- 全组断电、出料堵死、物流网没有机器人时，换另一张订单也无法解决。
-            -- 恢复后重新给搬运时间，不能把断电期间当成一次失败配送。
-            local offline=fb.boxes>0 and fb.offline==fb.boxes and fb.ready==0 and not dry
-            if jam or offline then
-                job.last_block=tick
-                fb.hold=jam and "机器停电、停用或出料堵塞" or "物流网暂不可用"
-            elseif job.last_block and not fb.finished and tick-job.last_block<C.STARTUP_GRACE_SECONDS*60 then
-                fb.hold="恢复后等料"
-            end
-            -- 在途保护从开机、上次真实完工或恢复起算。指派反复变化、原料名称变化、
-            -- 外组交货都不能刷新上限。到货临界点另留一轮交接时间，避免刚落箱就退料。
-            local age=tick-math.max(job.started,job.last_finish or 0,job.last_block or 0)
-            -- 第一次真正派送可能晚于下单数分钟。派单起点只记一次，短暂漏读容忍几秒，
-            -- 反复派单/取消不能无限重开计时，只有真实完工才开始下一批。
-            if fb.useful then
-                job.assigned_at=job.assigned_at or tick
-                job.last_delivery=tick
-            end
-            local dispatch=age<C.DELIVERY_SECONDS*60
-            local carrying=job.last_delivery and tick-job.last_delivery<grace*60
-                and tick-job.assigned_at<C.DELIVERY_SECONDS*60
-            local queueing=fb.boxes>0 and fb.readers==fb.boxes and fb.ready==0
-                and (fb.busy+fb.offline==fb.boxes or (fb.fill==0 and not missing and not job.produced
-                    and not job.last_fill and not job.last_motion))
-            if not fb.hold and not dry then
-                -- 低电、低速机器可能隔几次采样才推进一次，不能恰好在时间片边界切断。
-                if not fb.finished and job.last_motion and tick-job.last_motion<grace*60 then
-                    fb.hold=fb.moving and "本组正在制作" or "等待本轮制作"
-                elseif not fb.finished and job.last_fill and tick-job.last_fill<grace*60 then
-                    fb.hold="到货交接"
-                elseif not fb.finished and carrying then
-                    fb.hold=fb.covered>0 and "一套原料配送中" or "部分原料配送中"
-                elseif job.picked and blind and not job.produced and age<C.PICKUP_SECONDS*60 then
-                    fb.hold="等疑似在途的首批原料"
-                elseif not fb.finished and dispatch and queueing then
-                    fb.hold="等待机器人接单"
-                end
-            end
-            -- 时间片让位须避开未完成的制作。生产后再断料，至少从最后一次本组进展
-            -- 算起给足一轮。无反馈时仍以独立断料时钟收敛，公共缺口不能无限续期。
-            waiting_first=not job.has_progress and not stalled
-            if (protected and job.produced) or (timeslice and fb.finished) then
-                can_yield=true
-            elseif missing then
-                local start=math.max(job.short_since,job.last_finish or 0,job.last_motion or 0)
-                can_yield=not initial and tick-start>=grace*60
-            else
-                can_yield=not initial and (stalled or timeslice)
-            end
-            if fb.hold then
-                can_yield=false
-                stalled=false
-            end
             if dry then
-                var.issues[job.key]="本组机器缺流体"
                 dry_inputs=job.data.fluids
+                job.dry_since=job.dry_since or tick
+                var.issues[job.key]="本组机器缺流体"
+            else job.dry_since=nil end
+            if jam or busy or fb.useful then
+                job.last_block=tick
+                if jam then fb.hold="机器停电、停用或出料堵塞"
+                elseif busy then fb.hold="等待机器人有空"
+                else fb.hold="等待已分派的原料" end
+            elseif not progressed and job.last_block and tick-job.last_block<C.STARTUP_GRACE_SECONDS*60 then
+                fb.hold="运力或设备恢复，等待交接"
+            elseif not progressed and job.last_motion and tick-job.last_motion<grace*60 then
+                fb.hold=fb.moving and "本组正在制作" or "等待本轮制作"
+            end
+            waiting_first=not job.produced
+            local timeout=math.max(C.STALL_SECONDS,cycle*C.SLOW_RECIPE_FACTOR,cycle)
+            -- 停滞只用来收缩库存，绝不是换单依据。机器人排队、在途时不撤回请求。
+            stalled=not fb.hold and elapsed>=(C.STARTUP_GRACE_SECONDS+timeout)*60
+                and tick-math.max(job.last_progress,job.last_motion or 0,job.estimate or 0)>=timeout*60
+            if job.produced and not fb.hold then
+                -- 已有真实产出后，缺料需要持续且无有效派送。时间片只在本轮确认出货时交接。
+                local gap=math.max(job.short_since or tick,job.last_progress,job.last_motion or 0)
+                local timeslice=C.MAX_RUN_SECONDS>0 and elapsed>=math.max(C.MIN_RUN_SECONDS,
+                    C.MAX_RUN_SECONDS,C.STARTUP_GRACE_SECONDS+timeout)*60
+                can_yield=(timeslice and progressed) or (protected and progressed)
+                    or (missing and tick-gap>=grace*60)
+                    or (dry and tick-job.dry_since>=grace*60)
             end
         end
     end
@@ -597,7 +664,6 @@ if not job or (can_yield and count>1) then
     for key in pairs(var.cache) do
         if not demands[key] then
             var.cache[key]=nil
-            var.retry[key]=nil
             var.issues[key]=nil
         end
     end
@@ -660,7 +726,7 @@ if not job or (can_yield and count>1) then
                                 end
                             end
                             if yield<=0 or (#r.products>1 and not C.ALLOW_MULTI_PRODUCT) then fit=false end
-                            -- 流体只校验已接管路；物流网络没有罐内读数，不能推断压力或余量。
+                            -- 先校验管路配置。实时流体余量只在机器已开放该输入时另行核实。
                             local has_fluid=false
                             for _,v in ipairs(r.ingredients) do
                                 if v.type=="fluid" then
@@ -698,7 +764,7 @@ if not job or (can_yield and count>1) then
                                         local solids=selected.solids
                                         solids[ingredient]=(solids[ingredient] or 0)+v.amount
                                     elseif v.type=="fluid" then
-                                        selected.fluids[v.name]=true
+                                        selected.fluids[v.name]=(selected.fluids[v.name] or 0)+v.amount
                                     end
                                 end
                                 break
@@ -745,12 +811,37 @@ if not job or (can_yield and count>1) then
                     end
                     local stock=math.max(0,-red[ingredient])
                     -- 每个箱子至少要分到一套。库存不足整组一轮时，先试下一张单。
-                    local per_box=math.floor(stock/(amount*boxes))
+                    if stock<amount*boxes then missing=ingredient break end
+                    -- 候选的每种原料按网缓存，接口不可用时仍受主库存限制。
+                    if per_box_limit[ingredient]==nil then
+                        local cap=fb.disconnected and 0 or math.huge
+                        for _,pool in pairs(pools) do
+                            local ok,n=pcall(pool.net.get_supply_counts,{name=string.sub(ingredient,2),quality="normal"})
+                            local claimed=pool.claimed[ingredient] or 0
+                            if ok and n then
+                                local common=(n.storage or 0)+(n["active-provider"] or 0)+(n["passive-provider"] or 0)
+                                cap=math.min(cap,math.floor((common+(n.buffer or 0)-claimed)/pool.count))
+                                if pool.plain>0 then
+                                    cap=math.min(cap,math.floor((common-claimed)/pool.plain))
+                                end
+                            elseif claimed>0 then
+                                cap=math.min(cap,math.floor((-red[ingredient]-claimed)/boxes))
+                            end
+                        end
+                        per_box_limit[ingredient]=math.max(0,cap)
+                    end
+                    local per_box=math.min(math.floor(stock/(amount*boxes)),
+                        math.floor(per_box_limit[ingredient]/amount))
                     rounds=math.min(rounds,per_box)
                     if per_box==0 then
                         missing=ingredient
                         break
                     end
+                end
+                -- 必须全部机器都能读到该输入，且没有一台够一轮，才能断定本组缺液。
+                for fluid,amount in pairs(data.fluids) do
+                    local level=fluid_levels[fluid]
+                    if level and level.n==fb.machines and level.peak<amount then missing="="..fluid end
                 end
                 -- 全组缺同一种流体时，不能在两个都缺这种流体的配方之间来回切换。
                 if dry_inputs then
@@ -797,29 +888,17 @@ if not job or (can_yield and count>1) then
                 entry.skips=math.min(entry.skips+1,math.max(1,C.MAX_SUPPLY_SKIPS))
             end
         end
-        local old_retry,old_empty,old_switch=job and var.retry[job.key],var.empty_starts,var.last_switch
-        -- 记录最近一次让位的原因和实际启用时长，方便现场区分物流超时与正常轮换。
+        local last=var.last_switch
+        local previous=job
         if job then
             local reason="时间片"
-            if dry_inputs then reason="机器缺流体"
-            elseif not job.has_progress then reason="首批超时"
-            elseif job.missing then reason="生产中缺料"
-            elseif stalled then reason="产出停滞" end
-            if not job.has_progress then
-                var.empty_starts=math.min(2,(var.empty_starts or 0)+1)
-            else
-                var.empty_starts=0
-            end
+            if job.phase=="stage" then reason="备料断供，机器未换配方"
+            elseif dry_inputs then reason="机器缺流体"
+            elseif job.missing then reason="生产中缺料" end
             var.last_switch={from=job.key,to=choice,reason=reason,seconds=math.floor((tick-job.started)/60)}
-        end
-        -- 首批超时无论公共库存是否充足都要冷却并延长下次宽限，避免两张单反复互换。
-        -- 已有进展的普通断料仍可在原料补齐后重新参选。
-        if job and ((stalled and not job.missing) or not job.has_progress) then
-            var.cooldowns[job.key]=tick+math.max(delay,C.COOLDOWN_SECONDS*60)
-            var.issues[job.key]="无进展，已让位冷却"
-            if not job.has_progress then
-                local factor=(var.retry[job.key] or 1)*2
-                var.retry[job.key]=math.min(math.max(1,C.MAX_RETRY_FACTOR),factor)
+            -- 只给确实无法备齐的候选或已生产后断油的任务冷却，机器人忙不会产生冷却。
+            if job.phase=="stage" or dry_inputs then
+                var.cooldowns[job.key]=tick+math.max(delay,C.COOLDOWN_SECONDS*60)
             end
         end
         stalled=false
@@ -828,17 +907,12 @@ if not job or (can_yield and count>1) then
         fb.hold=nil
         var.next_read=nil
         local data=var.cache[choice].data
-        -- 同配方恢复无需排空；不同配方先停料并保持旧配方，让出料臂有时间清理。
         local same=var.output_recipe==data.name
-        local previous=job
-        job={key=choice,data=data,phase=same and "run" or "drain",
-             ready_at=tick+C.DRAIN_SECONDS*60,started=tick,last_progress=tick,
-             best_deficit=demands[choice],observed=fb.machines>0}
-        if previous and not same then
+        job={key=choice,data=data,phase=same and "start" or "drain",
+             ready_at=tick+C.DRAIN_SECONDS*60,started=tick,last_progress=tick}
+        if previous and previous.phase=="run" and not same then
             job.resume=previous
-            job.old_retry=old_retry
-            job.old_empty=old_empty
-            job.old_switch=old_switch
+            job.old_switch=last
         end
         var.cursor=choice
         coverage=chosen_coverage
@@ -846,15 +920,30 @@ if not job or (can_yield and count>1) then
     end
 end
 
--- 只在首次发单且整组原料偏少时预备一次。请求箱仍按红线收货，绿线 A 暂停机器和
--- 进料臂，减少最早到货的箱子被立刻取空又补货的机会。时间到即启动，不假定已全部送达。
-if job and job.phase=="run" and not job.requested and boxes>1 and coverage<normal and C.PRIME_SECONDS>0 then
-    job.phase="prime"
-    job.ready_at=tick+math.ceil(C.PRIME_SECONDS*60)
+-- 先发物流请求，见到一箱齐料才发新配方。库存充足也可能排不到机器人。
+-- 有现货可直接开机，省去固定预备时间。读不到设备时沿用原信号接口和首件锁。
+if job and job.phase=="start" then
+    local fresh=not job.requested
+    if fresh then job.thin_stock=boxes>1 and coverage<normal end
+    if next(job.data.solids) and fb.boxes>0 and (fb.ready==0 or job~=inspected) and sensor then
+        job.phase="stage"
+        fb.hold="等单箱齐套"
+    elseif fresh and job.thin_stock and C.PRIME_SECONDS>0 and fb.boxes==0 then
+        job.phase="prime"
+        job.ready_at=tick+math.ceil(C.PRIME_SECONDS*60)
+    else
+        job.phase="run"
+        job.best_deficit=red[job.key]
+        job.started=tick
+        job.last_progress=tick
+        job.thin_stock=nil
+        job.lost_since=nil
+        waiting_first=true
+    end
 end
 var.current=job
-if job and (job.phase=="run" or job.phase=="prime") then
-    var.output_recipe=job.data.name
+if job and job.phase~="drain" then
+    if job.phase=="run" then var.output_recipe=job.data.name end
     -- 先算每箱正常产能缓存。固定轮数也受缺口、实际原料和物品上限约束。
     local crafts=C.FIXED_CRAFTS
     if C.REQUEST_MODE=="seconds" then
@@ -867,29 +956,37 @@ if job and (job.phase=="run" or job.phase=="prime") then
     for _,amount in pairs(job.data.solids) do
         crafts=math.min(crafts,math.max(1,math.floor(C.MAX_REQUEST_PER_ITEM/amount)))
     end
-    -- 没有替代任务时一直等。无进展窗口到期后每箱留一套，减少占料并接住迟到的配送。
-    -- 宽限期间保留已有请求；有进展时重新核算，始终受剩余需求限制。
-    -- 正常有运力时沿用完整产能缓存。仅当发单前已确认运力紧张时先领一套，
-    -- 不能因第一批机器人刚出发、空闲数变成零就反向缩单。开工或运力恢复立即解除。
-    if not job.requested and fb.boxes>0 and fb.busy+fb.offline==fb.boxes then job.thin=true end
-    if job.produced or job.last_motion or (fb.readers>0 and fb.busy+fb.offline<fb.readers) then
-        job.thin=nil
-    end
-    if job.phase=="prime" or stalled or (job.missing and red[job.missing]>0)
-       or job.thin or (fb.boxes>0 and fb.offline==fb.boxes)
+    -- 供料正常时直接请求原产能缓存。稀缺或发单前已经没运力的组先每箱请求一套。
+    -- 已经发出的订单不因所有空闲机器人被派出而撤销，收尾始终按剩余需求封顶。
+    if not job.requested and busy then job.thin=true end
+    if job.produced or job.last_motion or (fb.routes>0 and fb.busy+fb.offline<fb.routes) then job.thin=nil end
+    local remaining=math.ceil(red[job.key]/job.data.yield/boxes)
+    if job.phase=="prime" or job.thin_stock or job.thin or stalled
        or (fb.machines>0 and fb.blocked==fb.machines) then
         available=1
     elseif job.missing then
-        local remaining=math.ceil(red[job.key]/job.data.yield/boxes)
-        available=math.min(remaining,progressed and 1 or job.requested or 1)
+        available=math.min(remaining,(progressed or red[job.missing]>0) and 1 or job.requested or 1)
+    elseif job.phase=="stage" and job.requested then
+        -- 主广播可能仍是旧值。第一箱没有齐套之前，不放大已核实的首批数量。
+        available=math.min(remaining,job.requested)
     end
     crafts=math.min(crafts,available)
-    -- 预备一套后首次放大也属于新派单。只记录这次放大，后续库存抖动不重启计时。
-    if blind and (not job.requested or
-       (job.phase=="run" and job.started==tick and job.requested<crafts and not job.picked)) then
-        local stock={}
-        for ingredient,_ in pairs(job.data.solids) do stock[ingredient]=math.max(0,-red[ingredient]) end
-        job.pickup={tick=tick,crafts=crafts,boxes=boxes,stock=stock}
+    -- 同帧竞争时仅给自己的 var 写入短期名额，不修改其他 Moon 或物流网。
+    -- 备料时逐箱扣除已到和已经分派的原料。一旦开工，后续补给回到正常库存判断。
+    if next(pools) and (job.phase=="stage" or not job.requested) then
+        local ticket={expires=tick+2*delay,nets={}}
+        for network,pool in pairs(pools) do
+            local pending={}
+            for key,amount in pairs(job.data.solids) do
+                local issued=amount*crafts*pool.count
+                if job.requested and pool.pending[key] then
+                    issued=math.min(issued,math.max(0,pool.pending[key]+amount*(crafts-job.requested)*pool.count))
+                end
+                if issued>0 then pending[key]=issued end
+            end
+            if next(pending) then ticket.nets[network]=pending end
+        end
+        if next(ticket.nets) then var.moon_supply_v33=ticket end
     end
     job.requested=crafts
     for ingredient,amount in pairs(job.data.solids) do
@@ -897,7 +994,9 @@ if job and (job.phase=="run" or job.phase=="prime") then
     end
     var.request_crafts=crafts
     if job.phase=="run" then result["green/@signal-A"]=1 end
-    if job.phase=="prime" then
+    if job.phase=="stage" then
+        var.status=C.GROUP_NAME.."：备料 "..job.data.name.."，"..(fb.hold or "等单箱齐套")
+    elseif job.phase=="prime" then
         var.status=C.GROUP_NAME.."：每箱预备一套 "..job.data.name
     elseif fb.hold then
         var.status=C.GROUP_NAME.."："..fb.hold.." "..job.data.name
@@ -909,7 +1008,7 @@ if job and (job.phase=="run" or job.phase=="prime") then
         var.status=C.GROUP_NAME..label..job.missing.." "..seconds.."秒"
     elseif stalled then
         var.status=C.GROUP_NAME.."：等待产出，保留一轮 "..job.data.name
-    elseif not job.has_progress then
+    elseif not job.produced then
         var.status=C.GROUP_NAME.."：等首件 "..job.data.name.." "..math.floor((tick-job.started)/60).."秒"
     else
         var.status=C.GROUP_NAME.."：生产 "..job.data.name
