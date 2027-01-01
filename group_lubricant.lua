@@ -1,4 +1,4 @@
--- V3.3.0：黑名单组执行器。整段粘贴到每组 Moon，不加 /c。
+-- V3.4.0：高级机器优先，分组黑名单。整段粘贴到每组 Moon，不加 /c。
 -- 输入红：V3主Moon缺口和原料广播；输入绿：本组黑名单常量（物品非零=禁止）。
 -- 输出绿：配方+A启停；输出红：各请求箱的原料请求。没有回传线路。
 
@@ -8,6 +8,15 @@ local C = {
     FORCE_NAME = "player",           -- 阵营内部名，通常player
     SURFACE_NAME = "nauvis",          -- 星球/表面内部名
     MACHINE_NAME = "assembling-machine-3", -- 本组机器型号
+    -- 同一主广播内，数值大的在线机器组独占它能制作的目标。相同优先级仍允许多组分工。
+    -- 组名、机器品质、插件和临时速度不会改变任务归属。模组机器可在这里指定优先级。
+    MACHINE_PRIORITIES = {
+        ["assembling-machine-1"]=0, ["assembling-machine-2"]=0, ["assembling-machine-3"]=0,
+        ["foundry"]=100, ["electromagnetic-plant"]=100, ["cryogenic-plant"]=100, ["biochamber"]=100,
+    },
+    SPECIALTY_PRIORITY = 100,        -- 未列出的自带正生产力机器使用此等级，其他机器默认为 0
+    ROUTE_TTL_POLLS = 3,             -- 高级组停止刷新多久后释放归属，单位为该组轮询周期
+
     MACHINE_QUALITY = "normal",       -- 用于基础速度估计；实际产物仍为普通品质
     POLL_TICKS = 60,                  -- 每秒运行一次，不用每tick执行
     BLACKLIST_NONZERO = true,         -- true：名单正负非零都禁止；false：仅正数禁止
@@ -23,7 +32,7 @@ local C = {
     SLOW_RECIPE_FACTOR = 3,           -- 慢配方保留足够的正常制作时间
     COOLDOWN_SECONDS = 60,            -- 确认备料断供或缺液并让位后，短暂避开该目标
     MAX_RUN_SECONDS = 180,            -- 达到时间片后只在实际完工、运力可用时轮换，0 关闭
-    PEER_LIMIT = 128,                 -- 核对同物流网首批请求时最多查看的 Moon 记录数
+    PEER_LIMIT = 128,                 -- 核对同网首批请求的记录数上限，机器分工另算
     ACTIVE_SAMPLE_SECONDS = 5,     -- 正常连续出货时降低设备读取频率，停机和需求仍每轮检查
     WIRE_LIMIT = 128,               -- 每种颜色检查的连接点上限，超限后忽略该线的设备反馈
     SPREAD_GROUPS = true,           -- 轮询首次按 Moon 的 uid 分散起点
@@ -43,7 +52,6 @@ local C = {
     MAX_REQUEST_CRAFTS = 200,         -- 最多备料轮数；不再固定上限20
     MAX_REQUEST_PER_ITEM = 2000,      -- 每种原料请求上限，但至少满足单次制作
 
-    -- 只登记实际接好的流体。默认空表，纯固体组直接跳过流体配方。
     -- 本组所有三级组装机都接润滑油管。蓝带需要的红带和齿轮走请求箱，润滑油只走管道。
     -- 仍可做纯固体配方；若想专用，把其他目标加进本组绿线黑名单。
     FLUID_INPUTS = {["lubricant"]=true},
@@ -57,16 +65,16 @@ local C = {
     CACHE_SECONDS = 60,               -- 配方缓存寿命；修改配置后也可用R立即刷新
     MAX_CHECKED_TARGETS = 200,        -- 超过此数量停机，避免异常大任务表
     MAX_NEW_LOOKUPS_PER_POLL = 4,     -- 每次最多新查几种配方，分散开销
-    STATE_VERSION = 330,             -- 改状态结构时增加
+    STATE_VERSION = 340,             -- 改状态结构时增加
 }
 -- ==================== 以下为程序 ====================
 -- 先设 delay，保证所有提前返回的分支都按同一节奏检查恢复条件。
 delay=math.max(1,math.floor(C.POLL_TICKS))
 local tick=game.tick
 local reset=red["@signal-R"]>0 or green[C.LOCAL_RESET_SIGNAL]>0
--- Moon 保存代码后仍可能保留 var。跨版本、改组名或 R 复位都要丢弃旧任务和原料表。
-if reset or var.schema~=C.STATE_VERSION or var.group_name~=C.GROUP_NAME then
-    var={schema=C.STATE_VERSION,group_name=C.GROUP_NAME,cache={},cooldowns={},
+-- Moon 保存代码后仍可能保留 var。跨版本、改机器或组名、R 复位都要丢弃旧任务和原料表。
+if reset or var.schema~=C.STATE_VERSION or var.group_name~=C.GROUP_NAME or var.machine_name~=C.MACHINE_NAME then
+    var={schema=C.STATE_VERSION,group_name=C.GROUP_NAME,machine_name=C.MACHINE_NAME,cache={},cooldowns={},
          output_recipe="",cursor="",heartbeat=-1,heartbeat_tick=tick,issues={}}
 end
 
@@ -110,7 +118,12 @@ end
 local result={["green/@signal-A"]=0}
 var.request_crafts=0
 var.moon_supply_v33=nil
+-- 退出、暂停、断心跳及校验失败必须撤销旧分工。只有整轮成功后才公布新记录。
+var.moon_routes_v34=nil
+var.delegated={}
+var.routing_pending=nil
 if stop_reason then
+    var.market_keys=nil
     var.current=nil
     var.next_read=nil
     var.samples=nil
@@ -232,6 +245,40 @@ if sample and root and root.valid and root.unit_number==uid and defs and defs.wi
 end
 if sample then fb.boxes=#inputs end
 fb.machines=#units
+-- 机器组按现有主输入红线的电路网络区分。两套超市即使共用物流区，也不能互抢目标。
+-- 只读现有电路网络号，不创建连接点。这里保存编号，绝不将 LuaCircuitNetwork 写入 var。
+local priority=C.MACHINE_PRIORITIES[C.MACHINE_NAME]
+if priority==nil then
+    local receiver=machine.effect_receiver
+    local base=receiver and receiver.base_effect
+    priority=base and (base.productivity or 0)>0 and C.SPECIALTY_PRIORITY or 0
+end
+priority=math.max(0,math.floor(priority))
+local bus_id
+local input_pin=defs and defs.wire_connector_id and defs.wire_connector_id.combinator_input_red
+if root and root.valid and root.unit_number==uid and input_pin then
+    local ok,net=pcall(root.get_circuit_network,input_pin)
+    if ok and net and net.valid then bus_id=net.network_id end
+end
+var.priority=priority
+var.bus_id=bus_id
+-- 只有确认本组控制线上存在对应机器，才为它保留订单。低频取样之间复用机器数量。
+-- 暂时没原料、机器人忙、正在制作其他成品，均不改变机器能执行的配方。
+local card
+local verified=var.feedback and var.feedback.machines or 0
+if priority>0 then
+    if not bus_id or verified==0 or fb.boxes==0 then
+        var.current=nil
+        var.next_read=nil
+        var.status="高级组未读到主电路、匹配机器或请求箱，暂停接单 "..C.MACHINE_NAME
+        if var.output_recipe~="" then result["green/~"..var.output_recipe]=1 end
+        out=result
+        return
+    end
+    card={uid=uid,bus=bus_id,force=C.FORCE_NAME,surface=C.SURFACE_NAME,machine=C.MACHINE_NAME,
+          priority=priority,expires=tick+math.max(2,C.ROUTE_TTL_POLLS)*delay,routes={}}
+end
+
 -- 保存的快照只有编号、配方名和数值。更换机器、配方变化或计数回绕时重新建基线。
 -- 公共产量可能来自别的组。只认本组同配方的完工增量，制作进度增加只表示仍在做。
 local samples={}
@@ -265,6 +312,7 @@ for _,e in ipairs(units) do
         samples[id]={name=name,done=done,progress=progress,tick=tick}
         if job and job.phase=="run" and name==job.data.name and (not q or q.name=="normal") then
             fb.matched=fb.matched+1
+            if progress>0 then fb.working=true end
             -- 新配方可能在第一次采样前就完成。必须由同一台机器的开机基线证明，
             -- 旧配方的进度不能冒充新进度，替换机器或计数回绕时重建基线。
             if old and old.tick==job.started and (old.name=="" or old.name==name) and done>old.done then
@@ -421,25 +469,71 @@ end
 local boxes=fb.boxes>0 and fb.boxes or math.max(1,math.floor(C.REQUEST_BOXES))
 local busy=fb.boxes>0 and fb.offline+fb.busy==fb.boxes
 local blind=fb.routes<boxes or fb.readers<boxes
--- 新单发出前会再次核对。物流机器人尚未接单时，公共库存可能还没扣掉另一组的请求。
--- 只读同版本子组在自己 var 里留下的短期记录，只匹配同一物流网。停机或失联后自动过期。
--- 稳定生产时跳过核对。限制遍历数量，避免大型存档里每轮扫描全部 Moon。
-if need_supply and next(pools) and nodes then
+-- 两种归属不能混用。抢料看物流网，机器分工看主输入红线的电路网。
+-- 只读同版组的短期记录。稳定出货的间隙跳过遍历，准备发料及首次开机前逐轮复核。
+local check_supply=need_supply and next(pools)~=nil
+local higher={}
+if (check_supply or (sample and bus_id)) and nodes then
     local checked=0
     for id,node in pairs(nodes) do
         checked=checked+1
-        if checked>C.PEER_LIMIT then fb.peer_limit=true break end
+        -- 只限制较重的物流明细核算。超过上限仍只读机器声明，防止后创建的铸造厂被漏掉。
+        if checked>C.PEER_LIMIT then
+            if check_supply then fb.peer_limit=true end
+            if not bus_id then break end
+        end
         local peer=id~=uid and node.vars and node.vars.var
-        local ticket=type(peer)=="table" and peer.schema==C.STATE_VERSION and peer.moon_supply_v33
-        if type(ticket)=="table" and type(ticket.expires)=="number" and ticket.expires>=tick and type(ticket.nets)=="table" then
-            for network,items in pairs(ticket.nets) do
-                local pool=pools[network]
-                if pool and type(items)=="table" then
-                    for key,n in pairs(items) do
-                        if type(n)=="number" and n>0 then pool.claimed[key]=(pool.claimed[key] or 0)+n end
+        if type(peer)=="table" and peer.schema==C.STATE_VERSION then
+            local offer=peer.moon_routes_v34
+            if bus_id and type(offer)=="table" and offer.bus==bus_id and offer.uid==id
+               and offer.force==C.FORCE_NAME and offer.surface==C.SURFACE_NAME
+               and type(offer.priority)=="number" and offer.priority>priority
+               and type(offer.expires)=="number" and offer.expires>=tick
+               and type(offer.routes)=="table" and type(offer.machine)=="string"
+               and node.e and node.e.valid and node.e.unit_number==id then
+                higher[#higher+1]=offer
+            end
+            local ticket=check_supply and checked<=C.PEER_LIMIT and peer.moon_supply_v33
+            if type(ticket)=="table" and type(ticket.expires)=="number" and ticket.expires>=tick and type(ticket.nets)=="table" then
+                for network,items in pairs(ticket.nets) do
+                    local pool=pools[network]
+                    if pool and type(items)=="table" then
+                        for key,n in pairs(items) do
+                            if type(n)=="number" and n>0 then pool.claimed[key]=(pool.claimed[key] or 0)+n end
+                        end
                     end
                 end
             end
+        end
+    end
+end
+-- 只比较当前单和可回退单，正常连续生产时不展开整张任务表。
+-- 配方名表示能做，false 表示已排除，nil 表示新目标还没核验完。待核验只拦截新发单。
+local handing,checking=false,false
+if job and #higher>0 then
+    for i,order in ipairs({job,job.resume}) do
+        local best,pending=nil,false
+        for _,offer in ipairs(higher) do
+            local route=offer.routes[order.key]
+            if route==nil then pending=true
+            elseif route and (not best or offer.priority>best.priority) then best=offer end
+        end
+        if best then var.delegated[order.key]=best.machine end
+        if i==2 then
+            if best or pending then job.resume=nil end
+        elseif job.phase~="run" then
+            -- 尚未把新配方发给机器，直接让单。排空期不能回滚到已归高级组的旧单。
+            if best or (pending and job.phase=="drain") then job=nil break end
+            -- 已有订单在路上时不撤物流请求，等高级组查完再决定能否首次发配方。
+            checking=pending
+        elseif best then
+            -- 高级组半途接入也不能打断本组首件。已完工后停补料，保留原配方收尾。
+            if fb.finished or (job.produced and fb.matched>0 and not fb.working) then
+                var.last_handoff={key=job.key,machine=best.machine,tick=tick}
+                job=nil
+                break
+            end
+            handing=true
         end
     end
 end
@@ -545,7 +639,10 @@ if job then
             end
             -- 红线已经请求原料，绿线仍锁住旧配方和进料臂。分散在多个箱子的部分原料
             -- 不可拼单，在途也不等于到货。进入实物核验后，偶尔读不到箱子也不能提前开机。
-            if fb.ready>0 and not dry then
+            if checking then
+                fb.hold="等待高级组核验新目标"
+                job.lost_since=nil
+            elseif fb.ready>0 and not dry then
                 job.phase="start"
             else
                 if dry then fb.hold="等待流体 ="..dry
@@ -561,7 +658,7 @@ if job then
                 stalled=job.lost_since and tick-job.lost_since>=C.SHORTAGE_GRACE_SECONDS*60 or false
                 can_yield=stalled
             end
-        elseif job.phase=="prime" and (fb.ready>0 or tick>=job.ready_at) then
+        elseif job.phase=="prime" and not checking and (fb.ready>0 or tick>=job.ready_at) then
             -- 只有最初就无法读取箱子时才会使用定时预备。中途恢复读数就采用实物核验。
             job.phase="start"
         elseif job.phase=="run" then
@@ -616,48 +713,65 @@ if job then
     end
 end
 
--- 稳定运行只查本配方。需要选单时再遍历广播，跳过全部负数库存。
-if not job or (can_yield and count>1) then
+-- 高级组即使正在等机器人或忙于其他订单，也要独立核验新目标。普通组正常生产时跳过选单。
+-- 本轮没有读取物流网余量时，交接后下一轮再选单，避免拿旧订单的可供量直接发料。
+local choosing=(not job and need_supply) or (can_yield and count>1 and not handing)
+if choosing or card then
     local demands={}
     local keys={}
-    -- 前面的 T/N 已刷新 Moon 0.1.12 输入。只查看代理的缓存字段，保留类型前缀。
-    -- 直接遍历代理会先缩写所有信号，连本应跳过的同名配方也可能触发 control.lua:98。
-    local cache,stamp
-    if registry then
-        for field,value in next,red do
-            if field=="_cache" then cache=value end
-            if field=="_cache_tick" then stamp=value end
+    -- 高级组只缓存已核对过的正缺口名称。数量不变且逐项仍为正数，说明本轮名单没变。
+    -- 每次仍重读实际缺口、黑名单、配方启用状态；无须每秒枚举成千上万条负库存。
+    if card and var.market_keys and #var.market_keys==count then
+        for _,key in ipairs(var.market_keys) do
+            if (registry and not registry[key]) or not p.item[string.sub(key,2)] or red[key]<=0 then break end
+            demands[key]=red[key]
+            keys[#keys+1]=key
         end
     end
-    local iter,state,first=next,cache,nil
-    if stamp~=tick or type(cache)~="table" then
-        -- 其他构建走标准输入迭代，解析失败时撤销上轮请求，下一次轮询自动重试。
-        local ok
-        ok,iter,state,first=pcall(pairs,red)
-        if not ok then
+    if #keys~=count then
+        keys,demands={},{}
+        -- 前面的 T/N 已刷新 Moon 0.1.12 输入。只查看代理的缓存字段，保留类型前缀。
+        -- 直接遍历代理会先缩写所有信号，连本应跳过的同名配方也可能触发 control.lua:98。
+        local cache,stamp
+        if registry then
+            for field,value in next,red do
+                if field=="_cache" then cache=value end
+                if field=="_cache_tick" then stamp=value end
+            end
+        end
+        local iter,state,first=next,cache,nil
+        if stamp~=tick or type(cache)~="table" then
+            -- 其他构建走标准输入迭代，解析失败时撤销上轮请求，下一次轮询自动重试。
+            local ok
+            ok,iter,state,first=pcall(pairs,red)
+            if not ok then
+                var.current=nil
+                var.status="广播红线信号解析失败"
+                out=result
+                return
+            end
+        end
+        for signal,value in iter,state,first do
+            if value>0 then
+                local key=signal
+                if string.sub(key,1,7)=="normal/" then key=string.sub(key,8) end
+                if string.sub(key,1,1)~="#" then key="#"..key end
+                if (not registry or registry[key]) and p.item[string.sub(key,2)] and not demands[key] then
+                    demands[key]=value
+                    keys[#keys+1]=key
+                end
+            end
+        end
+        -- 核对广播完整性。缺口数不符时清输出，等下一份完整广播再试。
+        if #keys~=count then
             var.current=nil
-            var.status="广播红线信号解析失败"
+            var.status="缺口广播数量不符"
             out=result
             return
         end
-    end
-    for signal,value in iter,state,first do
-        if value>0 then
-            local key=signal
-            if string.sub(key,1,7)=="normal/" then key=string.sub(key,8) end
-            if string.sub(key,1,1)~="#" then key="#"..key end
-            if (not registry or registry[key]) and p.item[string.sub(key,2)] and not demands[key] then
-                demands[key]=value
-                keys[#keys+1]=key
-            end
-        end
-    end
-    -- 只在选单时核对广播完整性。缺口数不符时清输出，等下一份完整广播再试。
-    if #keys~=count then
-        var.current=nil
-        var.status="缺口广播数量不符"
-        out=result
-        return
+        -- 首次或目标增删后才排序，便于从上次目标继续轮询。
+        table.sort(keys)
+        if card then var.market_keys=keys end
     end
     -- 清理已撤销目标，长期增删目标也不会无限积累缓存；冷却以绝对 tick 计时。
     for key,until_tick in pairs(var.cooldowns) do
@@ -671,7 +785,6 @@ if not job or (can_yield and count>1) then
     end
     -- 排序后从上次目标的下一项开始，避免固定排第一的物品垄断。首次用 uid 错开各组。
     -- 即使目标列表增删，也按物品名继续轮询，不依赖不稳定的数组下标。
-    table.sort(keys)
     local start=1
     if var.cursor=="" and C.SPREAD_GROUPS then
         start=1+(tonumber(uid) or 0)%#keys
@@ -697,10 +810,31 @@ if not job or (can_yield and count>1) then
         local key=keys[1+(start-1+offset)%#keys]
         local flag=green[key]
         local forbidden=flag>0 or (C.BLACKLIST_NONZERO and flag<0)
-        -- 本组名单和冷却先过滤，节省查询预算。当前任务不参与候选，避免“切给自己”。
-        if not forbidden and not var.cooldowns[key] and (not job or key~=job.key) then
+        -- 先按成品判断分工，再核本组用料。不能因为高级组忙、缺原料或排队就抢做。
+        -- 黑名单和工艺限制可以释放归属；暂时冷却、时间片和库存只影响本组何时开工。
+        local pick=choosing and not forbidden and not var.cooldowns[key] and (not job or key~=job.key)
+        if pick and #higher>0 then
+            local best
+            for _,offer in ipairs(higher) do
+                local route=offer.routes[key]
+                if route==nil then
+                    var.routing_pending=true
+                    pick=false
+                elseif route and (not best or offer.priority>best.priority) then
+                    best=offer
+                end
+            end
+            if best then
+                var.delegated[key]=best.machine
+                pick=false
+            end
+        end
+        if card and forbidden then card.routes[key]=false end
+        if not forbidden and (card or pick) then
             local entry=var.cache[key]
-            if not entry or tick-entry.checked>=cache_ticks then
+            -- 刚解锁的指定工艺不等整分钟负缓存，立即重新核验分类、原料信号和管路。
+            local unlocked=entry and entry.locked and force.recipes[entry.locked]
+            if not entry or tick-entry.checked>=cache_ticks or (unlocked and unlocked.enabled) then
                 if new_lookups<lookup_budget then
                     new_lookups=new_lookups+1
                     local item=string.sub(key,2)
@@ -789,6 +923,8 @@ if not job or (can_yield and count>1) then
                     end
                     -- 缓存兼容性（包括查无配方），原料库存每次重读，补料恢复无需等缓存过期。
                     entry={checked=tick,data=selected or false,skips=entry and entry.skips or 0}
+                    local first=force.recipes[names[1]]
+                    if not selected and first and not first.enabled then entry.locked=names[1] end
                     var.cache[key]=entry
                     if selected then var.issues[key]=nil
                     else var.issues[key]="无已解锁且兼容的配方/流体条件，或原料信号未登记" end
@@ -797,8 +933,22 @@ if not job or (can_yield and count>1) then
                     entry=nil
                 end
             end
-            if entry and entry.data and force.recipes[entry.data.name]
-               and force.recipes[entry.data.name].enabled then
+            local r=entry and entry.data and force.recipes[entry.data.name]
+            local capable=r and r.enabled and not r.hidden
+            if card and entry then
+                -- 查询预算用完的项目留空，等下轮继续核验。不能将未知误报成“不能做”。
+                if capable and registry then
+                    for ingredient in pairs(entry.data.solids) do
+                        if not registry[ingredient] then
+                            capable=false
+                            var.cache[key]=nil
+                            break
+                        end
+                    end
+                end
+                card.routes[key]=capable and entry.data.name or false
+            end
+            if pick and capable then
                 local data=entry.data
                 -- 先比较库存覆盖轮数，再用实际需求限制请求量，小尾单也能正常参选。
                 local rounds=math.huge
@@ -873,7 +1023,11 @@ if not job or (can_yield and count>1) then
                         chosen_coverage=rounds
                         chosen_crafts=math.min(rounds,math.ceil(demands[key]/data.yield/boxes))
                     end
-                    if not largest and (boxes==1 or rank==4) then break end
+                    -- 高级组还要查余下目标能否承接，但无须再查它们的库存。
+                    if not largest and (boxes==1 or rank==4) then
+                        if not card then break end
+                        choosing=false
+                    end
                 end
             end
         end
@@ -909,9 +1063,10 @@ if not job or (can_yield and count>1) then
         fb.hold=nil
         var.next_read=nil
         local data=var.cache[choice].data
-        local same=var.output_recipe==data.name
+        -- 首轮可能先于同网高级组执行。至少留一轮发现时间，避免旧同名配方直接重启抢单。
+        local same=var.output_recipe==data.name and not bus_id
         job={key=choice,data=data,phase=same and "start" or "drain",
-             ready_at=tick+C.DRAIN_SECONDS*60,started=tick,last_progress=tick}
+             ready_at=tick+math.max(C.DRAIN_SECONDS*60,bus_id and 2*delay or 0),started=tick,last_progress=tick}
         if previous and previous.phase=="run" and not same then
             job.resume=previous
             job.old_switch=last
@@ -963,7 +1118,7 @@ if job and job.phase~="drain" then
     if not job.requested and busy then job.thin=true end
     if job.produced or job.last_motion or (fb.routes>0 and fb.busy+fb.offline<fb.routes) then job.thin=nil end
     local remaining=math.ceil(red[job.key]/job.data.yield/boxes)
-    if job.phase=="prime" or job.thin_stock or job.thin or stalled
+    if handing or job.phase=="prime" or job.thin_stock or job.thin or stalled
        or (fb.machines>0 and fb.blocked==fb.machines) then
         available=1
     elseif job.missing then
@@ -996,7 +1151,10 @@ if job and job.phase~="drain" then
     end
     var.request_crafts=crafts
     if job.phase=="run" then result["green/@signal-A"]=1 end
-    if job.phase=="stage" then
+    if handing then
+        var.next_read=nil
+        var.status=C.GROUP_NAME.."：等待本组完工，随后交给 "..var.delegated[job.key]
+    elseif job.phase=="stage" then
         var.status=C.GROUP_NAME.."：备料 "..job.data.name.."，"..(fb.hold or "等单箱齐套")
     elseif job.phase=="prime" then
         var.status=C.GROUP_NAME.."：每箱预备一套 "..job.data.name
@@ -1017,9 +1175,14 @@ if job and job.phase~="drain" then
     end
 elseif job then
     var.status=C.GROUP_NAME.."：换配方停料等待"
+elseif var.routing_pending then
+    var.status=C.GROUP_NAME.."：等待高级组核验新目标"
+elseif next(var.delegated) then
+    var.status=C.GROUP_NAME.."：已给高级组留单，其余目标暂不可做"
 else
     var.status=C.GROUP_NAME.."：等待可用任务（检查缺料/名单/冷却/配方）"
 end
 -- 统一在状态更新后写一次配方。提前写旧键会在切换首秒同时输出两个配方。
 if var.output_recipe~="" then result["green/~"..var.output_recipe]=1 end
+var.moon_routes_v34=card
 out=result

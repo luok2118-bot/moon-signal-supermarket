@@ -1732,6 +1732,339 @@ do
     check(o['green/@signal-A']==1 and o['green/~inserter']==1,'different quality pickup does not block a normal kit')
 end
 
+-- V3.4：按已有输入红线识别同一套超市。物流网络可相同，主广播不同则分工隔离。
+do
+    local foundry=assert(io.open('group_foundry.lua')):read('*a')
+    local em=assert(io.open('group_electromagnetic.lua')):read('*a')
+    local marker='-- ==================== 以下为程序'
+    for _,src in ipairs({foundry,em}) do
+        check(src:sub(assert(src:find(marker,1,true)))==group_source:sub(assert(group_source:find(marker,1,true))),
+            'all specialty presets use the same scheduler')
+        check(src:find('FLUID_INPUTS = {}',1,true) and src:find('FLUID_OUTPUTS = {}',1,true),
+            'no pipe assumed on the new machines')
+    end
+    local belt,fast,blue='#transport-belt','#fast-transport-belt','#express-transport-belt'
+    local iron,gear='#iron-plate','#iron-gear-wheel'
+    local function add(nodes,id,src,bus_id,boxes,machines)
+        local e,run=fixture(src)
+        e.uid=id
+        local r=attach(e,boxes or 2,machines or 2)
+        local name=src:match('MACHINE_NAME = "([^"]+)"')
+        local recipes=e._api.game.forces.player.recipes
+        local p=e._api.prototypes
+        p.entity.foundry={crafting_categories={metallurgy=true},ingredient_count=255,get_crafting_speed=function()return 4 end}
+        p.entity['electromagnetic-plant']={crafting_categories={electromagnetics=true},ingredient_count=255,
+            get_crafting_speed=function()return 2 end}
+        for _,unit in ipairs(r.units) do unit.name=name end
+        local function make(item,materials,categories)
+            p.item[item]={}
+            recipes[item]=recipe(item,materials,{material(item,item=='transport-belt' and 2 or 1)},categories)
+        end
+        make('transport-belt',{material('iron-plate',1),material('iron-gear-wheel',1)},{'crafting','metallurgy'})
+        make('fast-transport-belt',{material('iron-gear-wheel',5),material('transport-belt',1)},{'crafting','metallurgy'})
+        make('electronic-circuit',{material('iron-plate',1),material('copper-cable',3)},{'crafting','electromagnetics'})
+        make('molten-only',{material('molten-iron',10,'fluid')},{'metallurgy'})
+        make('pipe-output',{material('iron-plate',1)},{'metallurgy'})
+        recipes['pipe-output'].products[2]=material('water',1,'fluid')
+        table.insert(recipes['express-transport-belt'].categories,'metallurgy')
+        table.insert(recipes['copper-cable'].categories,'electromagnetics')
+        e._api.defines.wire_connector_id.combinator_input_red=1
+        r.circuit={valid=true,network_id=bus_id or 55}
+        r.root.get_circuit_network=function(pin)
+            if pin~=1 then error('only the existing red input is a valid market') end
+            return r.circuit
+        end
+        nodes[id]=e._api.global.combinators[id]
+        e._api.global.combinators=nodes
+        local function poll(sec,targets,flags)
+            local o=run(sec*60,bus(targets,sec*60),flags or {})
+            nodes[id].vars.var=e.var
+            return o
+        end
+        return e,r,poll,recipes
+    end
+    -- 冷启动、不同执行顺序、两组使用相同原料、低级组旧配方与新目标同名。
+    for _,high_first in ipairs({false,true}) do
+        local nodes,d={}, {[belt]=900}
+        local a,ar,low=add(nodes,1001,group_source)
+        local f,fr,high=add(nodes,1002,foundry)
+        low(0,{})
+        a.var.output_recipe='transport-belt'
+        ar.boxes[1].stock={['iron-plate']=1,['iron-gear-wheel']=1}
+        fr.net.available_logistic_robots=0
+        local wrong=0
+        for sec=1,1200 do
+            if high_first then high(sec,d) end
+            local o=low(sec,d)
+            if not high_first then high(sec,d) end
+            if o['green/@signal-A']~=0 or o['red/#iron-plate'] or o['red/#iron-gear-wheel'] then wrong=wrong+1 end
+        end
+        check(wrong==0 and not a.var.current and a.var.delegated[belt]=='foundry','no lower job during 1200s of robot starvation')
+        check(f.var.current.phase=='stage' and f.var.request_crafts==1 and f.var.output_recipe=='',
+            'busy robots leave the foundry waiting for one physical kit')
+        check(copy_saved(f.var).moon_routes_v34.routes[belt]=='transport-belt' and not fr.wrong and not ar.wrong,
+            'save-safe offer on an existing circuit')
+        fr.boxes[1].stock['iron-plate']=1
+        fr.boxes[2].stock['iron-gear-wheel']=1
+        check(high(1201,d)['green/@signal-A']==0,'two partial belt kits do not start the foundry')
+        fr.stock_kit()
+        local o=high(1202,d)
+        check(o['green/@signal-A']==1 and o['green/~transport-belt']==1,'a whole local kit starts the foundry')
+        fr.net.available_logistic_robots=20
+        fr.units[1].products_finished=1
+        high(1203,d)
+        d['#copper-cable']=100
+        d['#rail']=100
+        low(1204,d)
+        high(1204,d)
+        low(1205,d)
+        check(a.var.current and a.var.current.key~=belt and f.var.current.key==belt,
+            'ordinary group handles a different product during foundry work')
+        check(f.var.moon_routes_v34.routes['#rail']==false and f.counts.recipe_scans==0,
+            'active foundry advertises exclusions without scanning all recipes')
+    end
+    do
+        local nodes,d={}, {[belt]=100,[blue]=150,['#molten-only']=100,['#pipe-output']=100}
+        local f,fr,high=add(nodes,1010,foundry)
+        local a,ar,oil=add(nodes,1011,oil_source)
+        local b,br,low=add(nodes,1012,group_source)
+        for sec=0,3 do high(sec,d) oil(sec,d) low(sec,d) end
+        local routes=f.var.moon_routes_v34.routes
+        check(routes[belt] and routes[blue]==false and routes['#molten-only']==false and routes['#pipe-output']==false,
+            'dry foundry never reserves input or output fluid routes')
+        check(f.var.current.key==belt and a.var.current.key==blue and not b.var.current,'oil assembler retains express belts')
+        ar.stock_kit()
+        local o=oil(4,d)
+        check(o['green/~express-transport-belt']==1 and o['red/#fast-transport-belt'] and not o['red/=lubricant'],
+            'oil group uses its usual dry material requests')
+    end
+    do
+        local nodes,d={}, {[belt]=100,['#electronic-circuit']=100,['#copper-cable']=-1000,['#rail']=100}
+        local f,fr,high=add(nodes,1015,foundry)
+        local e,er,plant=add(nodes,1016,em)
+        local a,ar,low=add(nodes,1017,group_source)
+        for sec=0,2 do high(sec,d) plant(sec,d) low(sec,d) end
+        check(f.var.current.key==belt and e.var.current.key=='#electronic-circuit' and a.var.current.key=='#rail',
+            'foundry and electromagnetic plant outrank an assembler independently')
+        check(a.var.priority==0 and f.var.priority==100 and e.var.priority==100,'explicit priorities')
+        local _,_,other=add(nodes,1018,foundry)
+        other(3,d)
+        check(nodes[1018].vars.var.current.key==belt,'same-tier foundries may work together')
+    end
+    do
+        local nodes,d={}, {[belt]=500,[iron]=-1}
+        local f,fr,high=add(nodes,1101,foundry)
+        local a,ar,low=add(nodes,1102,group_source,55,1,1)
+        for sec=0,6 do high(sec,d) low(sec,d) end
+        check(not f.var.current and not a.var.current and a.var.delegated[belt]=='foundry',
+            'not enough for two foundry chests does not authorize a one-box assembler')
+        d[iron]=-2
+        high(7,d)
+        fr.net.get_supply_counts=function(item)return {storage=item.name=='iron-plate' and 1 or 1000} end
+        local o=high(9,d)
+        check(not o['red/#iron-gear-wheel'] and not f.var.current,'last-minute shortage cancels foundry dispatch')
+        fr.net.get_supply_counts=function()return {storage=1000} end
+        high(10,d)
+        o=high(12,d)
+        check(o['red/#iron-gear-wheel']==1 and o['red/#iron-plate']==1,'returning supply starts one full kit per box')
+    end
+    for _,reason in ipairs({'paused','reset','blacklist','other-bus','removed','expired','wrong-machine',
+        'no-machine','no-chest','disabled','conditions','blocked-recipe','no-circuit','other-surface','other-force'}) do
+        local nodes,d={}, {[belt]=100}
+        local src=reason=='blocked-recipe' and foundry:gsub('RECIPE_BLOCKLIST = {}','RECIPE_BLOCKLIST = {["transport-belt"]=true}') or foundry
+        local f,fr,high,recipes=add(nodes,1201,src,reason=='other-bus' and 56 or 55,reason=='no-chest' and 0 or 2,
+            reason=='no-machine' and 0 or 2)
+        local a,ar,low=add(nodes,1202,group_source)
+        if reason=='wrong-machine' then for _,u in ipairs(fr.units) do u.name='assembling-machine-3' end end
+        if reason=='disabled' then recipes['transport-belt'].enabled=false end
+        if reason=='conditions' then f._api.prototypes.entity.foundry.surface_conditions={{property='pressure',min=4000}} end
+        if reason=='no-circuit' then fr.circuit.valid=false end
+        high(0,d)
+        if reason=='paused' then high(1,d,{['@signal-S']=1})
+        elseif reason=='reset' then high(1,d,{['@signal-R']=1})
+        elseif reason=='blacklist' then high(1,d,{[belt]=-1})
+        elseif reason=='removed' then fr.root.valid=false
+        elseif reason=='other-surface' then f.var.moon_routes_v34.surface='vulcanus'
+        elseif reason=='other-force' then f.var.moon_routes_v34.force='other'
+        end
+        local sec=reason=='expired' and 4 or 1
+        low(sec,d)
+        check(a.var.current and a.var.current.key==belt,'assembler fallback for '..reason)
+    end
+    -- 新接入时分别处于排空、备料和未出首件。已经投产的订单必须保留到本地完工。
+    for _,phase in ipairs({'drain','stage','run'}) do
+        local nodes,d={}, {[belt]=500}
+        local a,ar,low=add(nodes,1301,group_source)
+        low(0,d)
+        if phase~='drain' then low(2,d) end
+        if phase=='run' then ar.stock_kit() low(3,d) end
+        check(a.var.current.phase==phase,'test begins at '..phase)
+        local f,fr,high=add(nodes,1302,foundry)
+        high(4,d)
+        local o=low(4,d)
+        if phase=='run' then
+            check(o['green/@signal-A']==1 and o['green/~transport-belt']==1 and not a.var.current.produced,
+                'foundry does not interrupt the first local craft')
+            d[belt]=100
+            for s=5,201 do high(s,d) low(s,d) end
+            check(a.var.current and a.var.current.phase=='run' and not a.var.last_handoff,'other output and timeout cannot force a handoff')
+            ar.units[1].products_finished=1
+            high(202,d)
+            o=low(202,d)
+            check(a.var.last_handoff and a.var.last_handoff.machine=='foundry','first actual completion hands off')
+        end
+        check(not a.var.current and not o['red/#iron-plate'] and o['green/@signal-A']==0,'lower stops at a safe boundary '..phase)
+    end
+    -- 超过单轮 4 项的核验预算，低级组只等待尚未验证的品种。高级组忙时也必须看新目标。
+    do
+        local nodes,d={}, {[belt]=300}
+        local f,fr,high,fh=add(nodes,1401,foundry)
+        local a,ar,low,al=add(nodes,1402,group_source)
+        high(0,d) high(2,d) fr.stock_kit() high(3,d)
+        for i=1,23 do
+            local name=string.format('belt-%02d',i)
+            for _,g in ipairs({a,f}) do
+                g._api.prototypes.item[name]={}
+                g._api.game.forces.player.recipes[name]=recipe(name,{material('iron-plate',1)},
+                    {material(name,1)},{'crafting','metallurgy'})
+            end
+            d['#'..name]=300
+        end
+        local wrong=0
+        for sec=4,80 do
+            local o=low(sec,d)
+            if a.var.current or o['red/#iron-plate'] then wrong=wrong+1 end
+            high(sec,d)
+        end
+        check(wrong==0 and not a.var.routing_pending and f.var.current.key==belt,
+            'bounded cold lookups and cache refresh do not leak jobs to lower tiers')
+        local total=0
+        for k,v in pairs(f.var.moon_routes_v34.routes) do if v then total=total+1 end end
+        check(total==24,'all 24 shared products remain reserved while the foundry is busy')
+        d['#belt-01']=nil
+        d['#rail']=100
+        high(81,d)
+        low(81,d)
+        check(a.var.current and a.var.current.key=='#rail' and f.var.moon_routes_v34.routes['#belt-01']==nil,
+            'same size target replacement is detected immediately')
+    end
+    -- 已有物流请求尚未启用机器。高级组暂时查不到该目标时，保留请求，不能抢先开机。
+    do
+        local nodes,d={}, {[belt]=400}
+        local a,ar,low=add(nodes,1501,group_source)
+        low(0,d)
+        low(2,d)
+        ar.stock_kit()
+        local f,fr,high=add(nodes,1502,(foundry:gsub('MAX_NEW_LOOKUPS_PER_POLL = 4','MAX_NEW_LOOKUPS_PER_POLL = 1')))
+        d['#copper-cable']=100
+        high(3,d)
+        local o=low(3,d)
+        check(f.var.moon_routes_v34.routes[belt]==nil and o['red/#iron-plate'] and o['green/@signal-A']==0,
+            'pending ownership holds an already ordered physical kit')
+        high(4,d)
+        o=low(4,d)
+        check(a.var.delegated[belt]=='foundry' and not o['red/#iron-plate'] and o['green/@signal-A']==0,
+            'pending handoff resolved without a new recipe')
+    end
+    do
+        local nodes,d={}, {[belt]=300}
+        local a,ar,low=add(nodes,1520,group_source)
+        local f,fr,high,fh=add(nodes,1521,foundry)
+        fh['transport-belt'].enabled=false
+        high(0,d)
+        low(0,d)
+        fh['transport-belt'].enabled=true
+        high(1,d)
+        low(1,d)
+        check(f.var.moon_routes_v34.routes[belt] and not a.var.current,
+            'newly unlocked route takes priority before negative cache expiry')
+        high(2,d,{[belt]=1})
+        low(2,d)
+        check(a.var.current and not f.var.current,'blacklist releases a shared item')
+        high(3,d)
+        low(3,d)
+        check(not a.var.current and f.var.current,'removing blacklist restores priority in drain')
+        high(4,{})
+        low(4,{})
+        check(not f.var.moon_routes_v34 and not f.var.market_keys and not a.var.current,'zero demand clears routing records')
+    end
+    -- 物流数量核算有上限，但不能因此忽略同网其他高级机器组。
+    do
+        local nodes,d={}, {[belt]=200}
+        for id=1,155 do nodes[id+10000]={vars={var={}}} end
+        local f,fr,high=add(nodes,1601,foundry)
+        local a,ar,low=add(nodes,1602,group_source)
+        high(0,d)
+        low(0,d)
+        check(a.var.feedback.peer_limit and a.var.delegated[belt]=='foundry' and not a.var.current,
+            'material accounting cap does not truncate machine routing')
+        fr.circuit.valid=false
+        high(1,d)
+        low(1,d)
+        check(not f.var.moon_routes_v34 and a.var.current,'lost market circuit revokes the offer')
+    end
+    -- 物品和配方内部名不同、多个高级等级同时在线。低级组必须按成品让位。
+    do
+        local nodes,d={}, {[belt]=100}
+        local src=foundry:gsub('RECIPE_OVERRIDES = {}','RECIPE_OVERRIDES = {["transport-belt"]="belt-alt"}')
+            :gsub('%["foundry"%]=100','["foundry"]=150')
+        local h,hr,top,recipes=add(nodes,1651,src)
+        recipes['belt-alt']=recipe('belt-alt',{material('iron-plate',2)},{material('transport-belt',2)},{'metallurgy'})
+        local f,fr,mid=add(nodes,1652,foundry)
+        local a,ar,low=add(nodes,1653,group_source)
+        top(0,d) mid(0,d) low(0,d)
+        check(h.var.current.data.name=='belt-alt' and h.var.priority==150 and not f.var.current and not a.var.current,
+            'overrides and different priority levels still resolve by product')
+        top(1,d,{['@signal-S']=1}) mid(1,d) low(1,d)
+        check(f.var.current and not a.var.current,'stopping top tier leaves the next compatible tier')
+    end
+    -- 纯固体白名单不写死为几个物品。按各自类别验证六种通用物流件和模组工艺。
+    do
+        local nodes,d={}, {[belt]=100,[fast]=100}
+        local f,fr,high,fh=add(nodes,1701,foundry)
+        local a,ar,low,al=add(nodes,1702,group_source)
+        for _,name in ipairs({'underground-belt','fast-underground-belt','splitter','fast-splitter','modded-belt'}) do
+            for _,e in ipairs({f,a}) do
+                e._api.prototypes.item[name]={}
+                e._api.game.forces.player.recipes[name]=recipe(name,{material('iron-plate',2)},
+                    {material(name,1)},{'crafting','metallurgy'})
+            end
+            d['#'..name]=50
+        end
+        for s=0,4 do high(s,d) low(s,d) end
+        local delegated=0
+        for k in pairs(d) do if a.var.delegated[k]=='foundry' then delegated=delegated+1 end end
+        check(delegated==7 and not a.var.current,'all six dry belt items plus an extra compatible mod product')
+        check(f.var.issues[fast] and f.var.current.key~=fast,'red belts wait for the outstanding yellow belts')
+        local saved=copy_saved(f.var)
+        f.var=saved
+        high(5,d)
+        low(5,d)
+        check(not a.var.current and f.var.moon_routes_v34.routes[fast]=='fast-transport-belt','save/reload keeps routing')
+    end
+    -- 有真实出货时仍要刷新归属，但复用已核实的目标和低频设备快照。
+    do
+        local nodes,d={}, {[belt]=50000}
+        local f,fr,high=add(nodes,1801,foundry,55,10,10)
+        local a,ar,low=add(nodes,1802,group_source)
+        fr.boxes[1].stock={['iron-plate']=100,['iron-gear-wheel']=100}
+        local count,wrong=0,0
+        for s=0,179 do
+            for _,m in ipairs(fr.units) do if s>2 then m.products_finished=m.products_finished+1 end end
+            local o=high(s,d)
+            if o['green/@signal-A']==1 then count=count+1 end
+            local other=low(s,d)
+            if other['red/#iron-gear-wheel'] or a.var.current or o['green/@signal-A']==1 and o['red/#iron-plate']~=80 then
+                wrong=wrong+1
+            end
+        end
+        check(count==178 and wrong==0 and fr.connections/2<=44,
+            '10 foundries keep their production buffer and fast path, no ownership gaps')
+        print(string.format('Foundry model: 10 machines, %d enabled polls, %d device samples, 0 assembler orders',count,fr.connections/2))
+    end
+    print('Priority model: two cold-start orders x 1200s without free robots, 0 assembler dispatches for reserved belts')
+end
+
 -- 多组连线与设备异常交错，库存、配送、断电、流体、停机、配方状态和读档各用不同周期。
 -- 这里只验证允许的输出、有限快照与恢复；注入的设备值不代表真实游戏吞吐量。
 do

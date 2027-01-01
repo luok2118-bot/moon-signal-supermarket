@@ -1,6 +1,6 @@
 # V3参数调整说明
 
-所有用户可调参数集中在主控、普通组、润滑油组代码开头的 `local C = {...}`。V3.2.0 升级到 V3.3.0 时仅替换对应子组代码并保存。新版本自动重建状态，不需要操作任何信号。
+所有用户可调参数集中在主控和四种子组代码开头的 `local C = {...}`。从 V3.3.0 升级时保存同一主控下各个子组的 V3.4.0 代码。新版本自动重建状态，不需要操作任何信号。
 
 ## 主Moon
 
@@ -24,7 +24,10 @@
 | GROUP_NAME | 普通组1 | 状态显示名；改名会清本组状态 |
 | FORCE_NAME | player | 阵营内部名 |
 | SURFACE_NAME | nauvis | 表面内部名 |
-| MACHINE_NAME | assembling-machine-3 | 机器型号，用于配方兼容 |
+| MACHINE_NAME | 普通、润滑油组 assembling-machine-3，铸造厂 foundry，电磁工厂 electromagnetic-plant | 用于识别本组设备、检查工艺和决定优先级 |
+| MACHINE_PRIORITIES | 组装机 0，铸造厂、电磁工厂、低温工厂和生物室 100 | 数字越大优先级越高。同级可并行，只有正优先级组对外声明 |
+| SPECIALTY_PRIORITY | 100 | 未列入上表且原型自带正生产力时的优先级。插件不影响等级 |
+| ROUTE_TTL_POLLS | 3 | 高级组最后一次声明超过多少个本组轮询周期后失效，至少 2 个周期。与等料、机器人配送、首件等待无关 |
 | MACHINE_QUALITY | normal | 估算基础速度用，不改变产物品质 |
 | POLL_TICKS | 60 | 每秒执行 |
 | BLACKLIST_NONZERO | true | 正负非零都拉黑；false仅正数拉黑 |
@@ -32,11 +35,13 @@
 | LOCAL_RESET_SIGNAL | @signal-R | 组输入绿线复位信号 |
 | MASTER_TIMEOUT_SECONDS | 10 | 主心跳停更多久后停机；应大于主检查间隔加传播余量 |
 
+分工按同一主输入红线电路、阵营和表面匹配，使用每组自己公布的优先级。只要高级组仍在线且允许这张工艺，就不会因暂时缺料、运力紧张或已有任务而把单转给低级组。没有高级组时，普通组自行选单。
+
 ## 子组：切换与跳过
 
 | 参数 | 默认 | 用途 |
 |---|---|---|
-| DRAIN_SECONDS | 2 | 新配方前清请求、停料等待 |
+| DRAIN_SECONDS | 2 | 新订单清请求、停料等待。读到主电路编号时至少保留两个轮询周期复核分工，包括同名配方重启 |
 | MIN_RUN_SECONDS | 10 | 时间片轮换下限。未确认本组首件时禁止自动轮换 |
 | STARTUP_GRACE_SECONDS | 30 | 运力或设备恢复后的交接保护，也用于计算何时收缩备料 |
 | SHORTAGE_GRACE_SECONDS | 15 | 备料断供、已出货后断料或断油的确认期。已出货后至少保护一轮理论制作时间 |
@@ -44,9 +49,9 @@
 | SLOW_RECIPE_FACTOR | 3 | 慢配方的观察窗口至少覆盖几次理论制作 |
 | COOLDOWN_SECONDS | 60 | 无法备齐或出货后缺油并实际让位的目标暂时避开多久 |
 | MAX_RUN_SECONDS | 180 | 正常出货时间片。达到后仅在本组完工且运力可用时换单。设 0 关闭 |
-| PEER_LIMIT | 128 | 发单复核最多查看的 Moon 记录数。只统计同物流网、同版本、尚未过期的首批请求 |
+| PEER_LIMIT | 128 | 只限制复核同物流网、同版本、尚未过期的首批请求所查的记录数。高级组分工另行判断 |
 | ACTIVE_SAMPLE_SECONDS | 5 | 正常完工后隔几秒再读设备。临近轮换、缺料、未出首件等情况仍按轮询周期读取 |
-| WIRE_LIMIT | 128 | 每种颜色检查的连接点上限，含 Moon 自身及内部连接。超限只忽略该线设备反馈 |
+| WIRE_LIMIT | 128 | 每种颜色检查的连接点上限，含 Moon 自身及内部连接。超限忽略该线设备反馈。高级组必须识别到请求箱及对应机器才能接单 |
 | SPREAD_GROUPS | true | 首次从 uid 对应的位置开始轮询，减少多组同步抢料。false 从排序首项开始 |
 | SELECTION_MODE | round_robin | 轮流挑；largest_deficit优先最大件数缺口，并非按价值或比例 |
 
@@ -77,7 +82,7 @@
 
 | 参数 | 默认 | 用途 |
 |---|---|---|
-| FLUID_INPUTS | 普通组 {}，润滑油组 {["lubricant"]=true} | 真正接好的输入流体名称->true |
+| FLUID_INPUTS | 普通、铸造厂、电磁工厂组 {}，润滑油组 {["lubricant"]=true} | 真正接好的输入流体名称->true |
 | FLUID_OUTPUTS | {} | 真正接好的输出流体名称->true |
 | FLUID_RECIPE_ALLOWLIST | {} | 空表按流体名称筛选；非空时额外限制流体配方 |
 | RECIPE_OVERRIDES | {} | 目标物品内部名->指定配方内部名，只影响该目标 |
@@ -87,7 +92,7 @@
 | CACHE_SECONDS | 60 | 配方缓存秒数，至少覆盖扫描一轮的时间；R立即清缓存 |
 | MAX_CHECKED_TARGETS | 200 | 子组接受目标品种数上限 |
 | MAX_NEW_LOOKUPS_PER_POLL | 4 | 每轮最多新查几种配方；品种多时分轮处理 |
-| STATE_VERSION | 330 | 升级时自动重建任务、设备快照与计时，避免沿用旧逻辑状态 |
+| STATE_VERSION | 340 | 升级时自动重建任务、设备快照与计时，避免沿用旧逻辑状态 |
 
 `RECIPE_OVERRIDES`例如 `{["某物品内部名"]="某配方内部名"}`，不写#或~。黑名单是物品级；配方黑名单是工艺级，不要混淆。
 
